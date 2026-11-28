@@ -20,7 +20,7 @@ python3 brief.py --selftest                                   # checks the lock 
 Python 3.9+, standard library only. Scheduled runs follow RUNBOOK.md. Copy `locks.json` and `overrides.json` from the Project next to `brief.py` before running.
 
 ## League facts
-- 16 teams, points scoring, Lock-in mode, matchup week Mon-Sun US Eastern (closes Mon ~18:00 NZ, ~17:00 NZ before NZ daylight saving starts).
+- 10 teams, points scoring, Lock-in mode, matchup week Mon-Sun US Eastern (closes Mon ~18:00 NZ, ~17:00 NZ before NZ daylight saving starts).
 - Lock-in: one game per player counts per week. After a starter plays, lock or pass before his next game.
   **An unlocked starter scores 0 at week's end**, so his last game of the week must be locked.
   Bench scores are assumed not lockable (unverified). Locked players' slots are frozen.
