@@ -208,11 +208,14 @@ def note_weeks(c):
     return n * (4.3 if m.group(3).startswith("month") else 1)
 
 
-def note_effect(comment, note_date, today, played_dates, team_done_dates):
+def note_effect(comment, note_date, today, played_dates, team_done_dates, status="out"):
     """How an ESPN injury note applies today: ("apply" | "expired" | "decayed", reason).
     note_date, today: US Eastern dates. played_dates: US dates the player played (minutes > 0).
-    team_done_dates: US dates of his team's finished games."""
+    team_done_dates: US dates of his team's finished games. status: ESPN status (lower case).
+    The one-game rule only clears an Out note about missing that game (rest, illness). A Day-To-Day note, or an
+    in-game exit ("won't return to Sunday's game"), means the problem carries on, so it keeps applying."""
     c = (comment or "").lower()
+    status = (status or "").lower()
     if any(d > note_date for d in played_dates):
         return "expired", "he has played since"
     if any(w in c for w in LONG_NO_DECAY):
@@ -224,7 +227,9 @@ def note_effect(comment, note_date, today, played_dates, team_done_dates):
         return "apply", ""
     long_ = any(w in c for w in LONG_DECAY)
     day = next((i for i, d in enumerate(DAYS) if d in c), None)
-    if not long_ and (day is not None or "tonight" in c):
+    in_game = any(w in c for w in ("not return", "won't return", "exited", "left the game", "left sunday", "left monday",
+                                       "left tuesday", "left wednesday", "left thursday", "left friday", "left saturday"))
+    if not long_ and (day is not None or "tonight" in c) and status == "out" and not in_game:
         if day is None:
             target = note_date
         else:  # the named day on or after the day before the note (notes are often posted after midnight)
@@ -240,10 +245,15 @@ def note_effect(comment, note_date, today, played_dates, team_done_dates):
 
 def selftest():
     D_ = dt.date
-    cases = [  # (comment, note date, today, played, team done, want)
+    cases = [  # (comment, note date, today, played, team done, want[, ESPN status])
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 24), [], set(), "expired"),
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 22), [], set(), "apply"),
         ("Giddey (ankle) won't play in Saturday's game against the Pacers.", D_(2026, 11, 28), D_(2026, 11, 28), [], {D_(2026, 11, 28)}, "expired"),
+        ("Giddey (ankle) won't play in Saturday's game against the Pacers.", D_(2026, 11, 28), D_(2026, 11, 30), [], set(), "apply", "day-to-day"),
+        ("Avdija will not return to Sunday's game against the Pelicans due to a right quad contusion.", D_(2026, 11, 29),
+         D_(2026, 11, 30), [], {D_(2026, 11, 29)}, "apply", "day-to-day"),
+        ("Avdija will not return to Sunday's game against the Pelicans due to a right quad contusion.", D_(2026, 11, 29),
+         D_(2026, 11, 30), [], {D_(2026, 11, 29)}, "apply", "out"),
         ("Duren (hamstring) will be re-evaluated in two weeks.", D_(2026, 11, 8), D_(2026, 11, 24), [], set(), "expired"),
         ("Duren (hamstring) will be re-evaluated in two weeks.", D_(2026, 11, 8), D_(2026, 11, 20), [], set(), "apply"),
         ("Wilson (hand) is expected to miss four to six weeks.", D_(2026, 11, 12), D_(2026, 12, 20), [], set(), "apply"),
@@ -252,8 +262,9 @@ def selftest():
         ("Out indefinitely (personal reasons).", D_(2026, 11, 1), D_(2026, 11, 30), [], set(), "decayed"),
     ]
     ok0 = True
-    for c, nd, td, pl, tdn, want in cases:
-        got = note_effect(c, nd, td, pl, tdn)[0]
+    for case in cases:
+        c, nd, td, pl, tdn, want = case[:6]
+        got = note_effect(c, nd, td, pl, tdn, case[6] if len(case) > 6 else "out")[0]
         if got != want:
             ok0 = False
             print(f"selftest: note '{c[:40]}' {nd}->{td}: got {got}, want {want}: FAIL")
@@ -509,7 +520,7 @@ def main():
         e = espn_raw.get(norm(name))
         if not e or not e["d_et"]:
             return e
-        eff, why = note_effect(e["comment"], e["d_et"], today_d, played, team_done.get(team, set()))
+        eff, why = note_effect(e["comment"], e["d_et"], today_d, played, team_done.get(team, set()), e["status"])
         if eff == "apply":
             return e
         stale_notes[name] = f"ESPN note of {e['d_et'].strftime('%d %b')} {'ignored' if eff == 'expired' else 'downgraded to 60%'}: {why}"
