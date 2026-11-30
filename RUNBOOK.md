@@ -62,24 +62,47 @@ These are the only state changes you may make without being asked. Save each fil
 5. TUESDAYS (NZ): also run `python3 brief.py --review` (last week's scorecard) and `--league`. Add a short section: the scorecard (locked vs best game, the advice at the time, season scored vs possible) and standings.
 6. Publish: docs.json maps a week's Monday (US date) to {"doc_id", "url"}. No doc for this week -> create "Jackal League 2 - Week <N> (<Mon DD Mon> - <Sun DD Mon> US)" with today's brief as its first tab and record it in docs.json (save back). Otherwise add a tab "<Day DD Mon>" (NZ date), placed first. Use the Claude Docs tools (load the docs skill or guide first, incl. topic.tabs). Open the doc with the Artifact tool.
    Tab, short and answer-first: Questions for Asher; Do now (NZ deadlines, most urgent first); Lock or pass (table); Lineup and upgrades (only changes worth acting on; waivers are reverse standings, no bidding); Trade ideas; Free agents; IR; Injuries and data warnings (which news pages you opened).
-7. Push (below).
+7. Chat steps and push (below).
 
 ## Run type: weekend evening (Sat + Sun 20:07 NZ)
 US weekend matinees tip about 05:00-07:00 NZ, before the daily run.
 1. Setup.
 2. Only what must happen BEFORE 08:01 NZ tomorrow: lock calls and lineup moves for games tipping before then (check each "Next tip (NZ)"). Everything later waits for the daily run. Web-search only a starter tipping before 08:01 who is Questionable/Doubtful/Day-To-Day with a stale note.
 3. Add a tab "<Day DD Mon> evening" (NZ date), placed first, to this week's doc (create it as in the daily run if missing): Questions for Asher; Before the morning; "everything else: see the 08:01 brief".
-4. Push (below). Nothing tipping before 08:01 -> "Nothing before the morning brief" + link.
+4. Chat steps and push (below). Nothing tipping before 08:01 -> "Nothing before the morning brief".
 
 ## Run type: week ahead (Monday evening, about an hour after the 17:59 NZ week close)
 The new US week hasn't started, so the brief shows "Week ahead" and runs win mode with the opponent at 0 banked. Sleeper may still show last week for a few hours; the brief detects this and uses the new week's matchup (a data warning says so).
 1. Setup.
 2. Check "Week ahead": games per player (4-game players), both lineups' games and expected points, win chance from the start, best adds for the week with waiver timing. Sanity-check the opponent named against the Sleeper app if the data warning about last week appears.
 3. Publish: the new week has no doc yet, so create "Jackal League 2 - Week <N> (<Mon DD Mon> - <Sun DD Mon> US)" with a first tab "<Day DD Mon> week ahead" and record it in docs.json (save back). Tab: Week ahead; Do now; Lineup; Free agents (with claim timing: a waiver claim placed tonight clears in about 2 days, so count only his games after that); Trade ideas.
-4. Push (below): opponent and win chance, my lineup's games vs his, the best 4-game or high-gain add with its claim timing, then the doc link.
+4. Chat steps and push (below): opponent and win chance, my lineup's games vs his, the best 4-game or high-gain add with its claim timing.
+
+## Chat steps (every run type; the main thing Asher reads, 30 Nov 2026)
+Asher reads the briefs on his phone, often with no PC. Every run ends with a final message in the run's chat, written for a phone screen. The doc tab stays as the full backup with tables. Format, exactly this shape, no tables, no code blocks:
+
+**Jackal brief: <Day DD Mon HH:MM> NZ** · week <N> vs <opponent> · win <X>% (or "win: send me his locked total")
+
+**Do these, in order:**
+1. <Deadline in NZ, e.g. "Before Tue 13:00"> — <one action, as he'd do it in the Sleeper app> (<reason in under 10 words>)
+2. ...
+
+**Lock or pass as games finish:** one line per open starter with a game coming: "<Name> (<Day HH:MM> NZ): lock if <threshold>+, else pass". Skip starters already locked or with no game left.
+
+**Questions for you:** only if the brief asks (starting slot, opponent total). Say how to answer: "reply here: <format>".
+
+**Worth a look:** at most 3 lines, each shown in full on one line: NEW trade ideas, an add or claim (with waiver timing), an injury that changes a call.
+
+Rules:
+- At most about 15 lines in total.
+- Every time is in NZ time, as "Tue 13:00".
+- Actions use the app's words: "Start X at UTIL", "Bench Y", "Move Z to SG", "Lock X", "Claim X, drop Y", "Move X to IR".
+- Nothing to do: say "Nothing to do until <next deadline>", plus the lock lines.
+- Put the same steps at the top of the doc tab.
+- When a game has been added to the schedule (e.g. NBA Cup), name it in the reason.
 
 ## Push (every run type)
-PushNotification, status proactive, under 200 characters, wrapped in <routine_summary> tags: any question for Asher first, then the most urgent action with its NZ deadline, then the doc link. Always send one, even when there's nothing to do.
+PushNotification, status proactive, under 200 characters, wrapped in <routine_summary> tags: any question for Asher first, then the most urgent action with its NZ deadline, then "steps in the chat". Always send one, even when there's nothing to do.
 Daily run: also name every trade idea and free-agent idea from "Do now" (gain +2 or more), shortest form ("Trade: George+Quickley→Johnson +4.4"), marking NEW ones and waiver claims ("Add Smith (waiver, clears Mon 18:04)"). If they don't all fit, give the count and the best one ("5 trade ideas, best: …; see doc").
 
 ## Edge cases
