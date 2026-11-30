@@ -22,6 +22,10 @@ python3 brief.py --selftest                                   # checks the lock 
 ```
 Python 3.9+, standard library only. Scheduled runs follow RUNBOOK.md. Copy the state files from the Project next to `brief.py` before running.
 
+Other scripts (not used by the daily runs):
+- `backtest/backtest_fetch.py` and `backtest/backtest_wlv.py`: the 2 Nov 2026 weekly-lock-value backtest (result in the Project, `BACKTEST-WLV-2026-11-02.md`). They `import brief`, so copy them next to `brief.py` and `config.json` to run.
+- `draft/board.py`: draft board ranked by FP/g in league scoring. `python3 board.py <last-season stats.json> <this-season stats.json> <out.csv>`. Replacement level is hard-coded for 16 teams (`rows[143]`): change it to teams × 9 − 1 for another league size.
+
 ## League facts
 - 10 teams, points scoring, Lock-in mode, matchup week Mon-Sun US Eastern (closes Mon 17:59 NZ; 16:59 from mid-March, 15:59 from April). Started in week 5.
 - Lock-in: one game per player counts per week. After a starter plays, lock or pass before his next game.
