@@ -307,6 +307,26 @@ def main():
     rostered = {pid: r["roster_id"] for r in rosters for pid in (r["players"] or []) + (r.get("reserve") or [])}
     slots = [s for s in league["roster_positions"] if s not in ("BN", "IR")]
 
+    # ---- waivers (PRD v6): a dropped player sits on waivers for waiver_clear_days. Sleeper transactions give the
+    # drop time; a drop inside a waiver claim counts from when the claim was processed (status_updated).
+    clear_days = (league.get("settings") or {}).get("waiver_clear_days", 2)
+    dropped_at = {}  # pid -> latest drop time (UTC) at or before now
+    for w in sorted({max(1, week - 1), week}):
+        tx = soft(SLEEPER + f"league/{L}/transactions/{w}", None, f"Sleeper transactions week {w}")
+        if tx is None:
+            WARN.append("waiver status falls back to 'his team played today' only")
+            continue
+        for t in tx:
+            if t.get("status") != "complete" or not t.get("drops"):
+                continue
+            at = dt.datetime.fromtimestamp((t.get("status_updated") or t.get("created") or 0) / 1000, UTC)
+            if at > now:  # replays with --now ignore later drops
+                continue
+            for pid in t["drops"]:
+                if pid not in dropped_at or at > dropped_at[pid]:
+                    dropped_at[pid] = at
+    my_wpos = (mine.get("settings") or {}).get("waiver_position")
+
     # ---- week window (Mon-Sun US Eastern)
     now_et = now.astimezone(ET)
     wk_start = (now_et - dt.timedelta(days=now_et.weekday())).date()
@@ -354,13 +374,13 @@ def main():
         glog[pid].sort(key=lambda g: g["date"])
 
     # ---- prior: last season's per-game FP, else this season's projection, else a flat baseline
-    prior = {}
+    prior, last_fpg = {}, {}  # last_fpg: real last-season FP/game only (never a projection), for display
     last = soft(SLEEPER2 + f"stats/nba/{int(season) - 1}?season_type=regular", [], "Sleeper last-season stats")
     for r in last:
         st = r.get("stats") or {}
         gp = st.get("gp") or 0
         if gp >= CFG["prior_min_gp"]:
-            prior[r["player_id"]] = fp(st) / gp
+            prior[r["player_id"]] = last_fpg[r["player_id"]] = fp(st) / gp
     proj = soft(SLEEPER + f"projections/nba/regular/{season}", {}, "Sleeper projections")
     for pid, st in proj.items():
         if pid not in prior and st and st.get("pts"):
@@ -423,6 +443,21 @@ def main():
             else:
                 out.append(D["default"])
         return out
+
+    def ros_dnp(pid):
+        """Long-run miss chance per game, for rest-of-season values (trades, stashes). Uses only notes that describe
+        a long absence; a single-game Out or day-to-day tag counts as the default."""
+        o = OV.get(nm(pid)) or {}
+        if "dnp" in o:
+            return o["dnp"]
+        e = espn_inj.get(norm(nm(pid))) or {}
+        c = (e.get("comment") or "").lower()
+        sl = P.get(pid, {}).get("injury_status")
+        if sl in ("IR", "Sus") or any(w in c for w in ("season", "surgery", "indefinitely", "extended", "expected to miss")):
+            return D["out_long"]
+        if "weeks" in c or "week" in c:
+            return 0.5
+        return D["default"]
 
     # ---- per-player valuation
     def team_of(pid):
@@ -599,6 +634,17 @@ def main():
     # free agents
     today_et = now_et.date().isoformat()
     played_today = {t for e in events if e["day"] == today_et and (e["done"] or e["state"] == "in" or tip(e["start"]) <= now) for t in e["teams"]}
+
+    def waiver_label(pid, team):
+        """None if he's a free agent now, else why he's on waivers. Either rule applies: dropped under
+        waiver_clear_days ago (Sleeper transactions), or his team's game today has started."""
+        at = dropped_at.get(pid)
+        if at and now - at < dt.timedelta(days=clear_days):
+            return f"waiver (clears {nz(at + dt.timedelta(days=clear_days))} NZ, approx.)"
+        if team in played_today:
+            return "waiver (team played today)"
+        return None
+
     fa = []
     for pid, p in P.items():
         if pid in rostered or not p.get("team") or not p.get("active"):
@@ -609,23 +655,78 @@ def main():
         if p.get("injury_status") in ("Out", "IR"):
             continue
         fa.append(player(pid))
+    def ros(pid):
+        """Rest-of-season value per game: blended mean x chance he plays (injury notes and overrides)."""
+        return model(pid)[0] * (1 - ros_dnp(pid))
+
     fa.sort(key=lambda r: -r["pass_value"])
+    cand_fa = fa[:20] + [r for r in sorted(fa, key=lambda r: -ros(r["pid"]))[:10] if r not in fa[:20]]
     droppable = sorted([x for x in pool if x["pid"] not in starters], key=lambda x: x["val"])[:4]
     ups = []
-    for r in fa[:20]:
+    for r in cand_fa:
         best = None
         for d_ in droppable:
             tp = [x for x in pool if x["pid"] != d_["pid"]] + [dict(pid=r["pid"], pos=r["pos"], val=r["pass_value"])]
             g = best_lineup([slots[i] for i in open_slots], tp)[0] - opt_total
             if best is None or g > best[0]:
                 best = (g, d_["pid"])
-        if best and best[0] > 0.5:
+        if best:  # always kept: the brief shows the top 5 even in a slow week
             ups.append(dict(add=r["name"], team=r["team"], pos="/".join(r["pos"]), val=r["pass_value"], left=len(r["games"]),
-                            drop=me[best[1]]["name"], gain=best[0], mu=r["mu"], waiver=r["team"] in played_today))
+                            drop=me[best[1]]["name"], gain=best[0], mu=r["mu"], ros=ros(r["pid"]), pid=r["pid"],
+                            wlabel=waiver_label(r["pid"], r["team"])))
+            ups[-1]["waiver"] = ups[-1]["wlabel"] is not None
     ups.sort(key=lambda x: (x["waiver"], -x["gain"]))
-    for u in [u for u in ups if not u["waiver"]][:1]:
+    # rest of season (PRD v6): does he improve my best 9-man lineup on rest-of-season values? He replaces whichever
+    # long-run bench player (outside that best 9) costs least; "over weakest bench" stays as a tie-breaker.
+    ros_pool = [dict(pid=p, pos=me[p]["pos"], val=ros(p)) for p in me_ids if me[p]["pos"]]
+    ros_base, ros_opt = best_lineup(slots, ros_pool)
+    ros_bench = [x for j, x in enumerate(ros_pool) if j not in set(ros_opt.values())]
+    weakest = min((x["val"] for x in ros_bench), default=0.0)
+    for u in ups:
+        u["ros_gain"] = u["ros"] - weakest
+        cand_x = dict(pid=u["pid"], pos=u["pos"].split("/") if u["pos"] else [], val=u["ros"])
+        best_r = None
+        for d_ in ros_bench or [None]:
+            tp = [x for x in ros_pool if d_ is None or x["pid"] != d_["pid"]] + [cand_x]
+            tot, asg = best_lineup(slots, tp)
+            if best_r is None or tot > best_r[0]:
+                best_r = (tot, len(tp) - 1 in asg.values(), d_)
+        u["ros_lineup"] = best_r[0] - ros_base
+        u["starts"] = best_r[1]
+        u["ros_drop"] = nm(best_r[2]["pid"]) if best_r[2] else None
+        lf = last_fpg.get(u["pid"])
+        xs = [g["fp"] for g in glog.get(u["pid"], []) if g["min"] > 0]
+        u["this_fpg"], u["this_gp"], u["last_fpg"] = (sum(xs) / len(xs) if xs else None), len(xs), lf
+
+    # IR: free slots, players who qualify (Out, Sus, DNR), and injured free agents worth stashing
+    ir_slots = (league.get("settings") or {}).get("reserve_slots") or league["roster_positions"].count("IR")
+    ir_free = max(0, ir_slots - len(reserve))
+    IR_OK = {"Out", "IR", "Sus", "DNR"}
+    ir_now = [me[p]["name"] for p in me_ids if P[p].get("injury_status") in IR_OK and p not in locked_pids
+              and not (p in starters and me[p]["lock"])]
+    if ir_free and ir_now:
+        actions.append(("0002", f"Move {', '.join(ir_now[:ir_free])} to IR ({ir_free} IR slot{'s' if ir_free > 1 else ''} free): opens a bench spot"))
+    stash = []
+    if ir_free:
+        for pid, p in P.items():
+            if pid in rostered or not p.get("team") or not p.get("active") or p.get("injury_status") not in IR_OK:
+                continue
+            mu_ = model(pid)[0]
+            if mu_ >= CFG["fa_prior_floor"]:
+                i_ = inj_info(pid)
+                stash.append(dict(name=nm(pid), team=p.get("team"), pos="/".join(p.get("fantasy_positions") or []), mu=mu_,
+                                  note=(i_["espn"] or {}).get("comment", "") or (p.get("injury_body_part") or ""),
+                                  wlabel=waiver_label(pid, p.get("team"))))
+        stash.sort(key=lambda s: -s["mu"])
+    wpos_s = f"your waiver priority {my_wpos} of {len(rosters)}" if my_wpos else "check your waiver priority"
+    claim = lambda u: f" (waiver claim: {u['wlabel'][len('waiver ('):-1]}; {wpos_s})" if u["waiver"] else ""
+    for u in sorted(ups, key=lambda u: -u["gain"])[:1]:
         if u["gain"] >= CFG["min_fa_gain"]:
-            actions.append(("9998", f"Consider adding {u['add']} ({u['pos']}, {u['team']}) for {u['drop']}: +{u['gain']:.1f} this week"))
+            actions.append(("9998", f"Consider adding {u['add']} ({u['pos']}, {u['team']}) for {u['drop']}: +{u['gain']:.1f} this week" + claim(u)))
+    for u in sorted([u for u in ups if u["starts"] and u["ros_lineup"] >= CFG["min_fa_gain"] and u["gain"] < CFG["min_fa_gain"]],
+                    key=lambda u: (-u["ros_lineup"], -u["ros_gain"]))[:1]:
+        actions.append(("9998", f"Rest of season: {u['add']} ({u['pos']}, {u['team']}) would start for you: +{u['ros_lineup']:.1f}/game "
+                                f"to your best lineup (drop {u['ros_drop']})" + claim(u)))
     # ---- win probability against this week's opponent
     wp = None
     opp_m = next((m for m in matchups if mm and m["matchup_id"] == mm.get("matchup_id") and m["roster_id"] != mine["roster_id"]), None)
@@ -717,48 +818,108 @@ def main():
 
     rec = {r["roster_id"]: (r["settings"]["wins"], r["settings"]["losses"]) for r in rosters}
 
-    # ---- trade search
+    # ---- trade search (every run): the trade bot's fairness check + best 9-man lineup gain for both sides
+    import itertools
+    tvc = {}
+
+    def tv(pid):
+        """Lineup value per game: blended mean x chance he plays."""
+        if pid not in tvc:
+            tvc[pid] = model(pid)[0] * (1 - ros_dnp(pid))
+        return tvc[pid]
+
+    def band(pid):
+        """Trade bot injury band (REVIEW-2026-11-25): long-term out 0.1, out for weeks 0.45, out 0.45, day-to-day 0.9."""
+        e = espn_inj.get(norm(nm(pid))) or {}
+        st, c = (e.get("status") or "").lower(), (e.get("comment") or "").lower()
+        sl = P.get(pid, {}).get("injury_status")
+        if st == "out" or sl in ("Out", "IR", "Sus"):
+            if any(w in c for w in ("season", "surgery", "indefinitely", "extended", "expected to miss")) or sl == "IR":
+                return 0.1
+            return 0.45
+        if st in ("day-to-day", "questionable", "doubtful") or sl in ("DTD", "GTD", "Questionable", "Doubtful"):
+            return 0.9
+        return 1.0
+
+    all_rostered = [p for p in rostered if p in P and P[p].get("fantasy_positions")]
+    n_start = len(rosters) * len(slots)
+    ranked = sorted((model(p)[0] for p in all_rostered), reverse=True)
+    BOT_R = ranked[n_start - 1] if len(ranked) >= n_start else (ranked[-1] if ranked else 19.0)
+    BOT = CFG.get("trade_bot", {})
+    bot_pass, bot_margin = BOT.get("pass_score", 70), BOT.get("safety_margin_ppg", 1.5)
+
+    def bot_value(pid):
+        return max(0.0, model(pid)[0] - BOT_R) * band(pid)
+
+    def bot_check(give, get):
+        a, b = sum(bot_value(p) for p in give), sum(bot_value(p) for p in get)
+        score = 100 * min(a, b) / max(a, b) if max(a, b) > 0 else 100.0
+        ok = score >= bot_pass or abs(a - b) < bot_margin
+        return ok, score, abs(a - b) < bot_margin and score < bot_pass
+
+    def total(ids):
+        pl = [dict(pid=p, pos=P[p].get("fantasy_positions") or [], val=tv(p)) for p in ids if P.get(p, {}).get("fantasy_positions")]
+        return best_lineup(slots, pl)[0]
+
+    healthy = lambda p: ros_dnp(p) < D["out_long"]  # long-term absences left out; short Out tags stay in
+    mine_ids = [p for p in mine["players"] if p not in reserve and p in P]
+    tradable = [p for p in mine_ids if healthy(p)]  # a lock stays with your roster after a trade, so locked players can be offered
+    base = total(mine_ids)
+    offers = []
+    for r in rosters:
+        if r["roster_id"] == mine["roster_id"]:
+            continue
+        their = [p for p in r["players"] if p not in (r.get("reserve") or []) and p in P]
+        tb = total(their)
+        top = sorted([p for p in their if healthy(p)], key=lambda p: -tv(p))[:6]
+        shapes = [((g,), (x,)) for x in top for g in tradable]
+        shapes += [(g, (x,)) for x in top for g in itertools.combinations(tradable, 2)]
+        shapes += [((g,), xs) for xs in itertools.combinations(top, 2) for g in tradable]
+        for give, get in shapes:
+            gm = total([p for p in mine_ids if p not in give] + list(get)) - base
+            if gm <= 0.5:
+                continue
+            gt = total([p for p in their if p not in get] + list(give)) - tb
+            if gt < CFG.get("min_trade_their_gain", 0.5):  # they need a reason to say yes
+                continue
+            ok, score, by_margin = bot_check(give, get)
+            if not ok:
+                continue
+            offers.append(dict(owner=owner[r["roster_id"]], rec="%d-%d" % rec[r["roster_id"]], give=[nm(p) for p in give],
+                               get=[nm(p) for p in get], me=gm, them=gt, score=score, margin=by_margin))
+    offers.sort(key=lambda f: -f["me"])
+    best_offers, seen = [], set()
+    for f in offers:  # one row per (team, what I get), best version first
+        k = (f["owner"], tuple(f["get"]))
+        if k in seen:
+            continue
+        seen.add(k)
+        best_offers.append(f)
+
+    def fair_s(f):
+        return "PASS (margin)" if f["margin"] else f"{f['score']:.0f}"
+
     if args.trades:
-        import itertools
-        tvc = {}
-
-        def tv(pid):
-            if pid not in tvc:
-                mu = model(pid)[0]
-                tvc[pid] = mu * (1 - dnp_list(pid, [dict(start="9999")])[0])
-            return tvc[pid]
-
-        def total(ids):
-            pl = [dict(pid=p, pos=P[p].get("fantasy_positions") or [], val=tv(p)) for p in ids if P.get(p, {}).get("fantasy_positions")]
-            return best_lineup(slots, pl)[0]
-
-        mine_ids = [p for p in mine["players"] if p not in reserve and p in P]
-        base = total(mine_ids)
-        found = []
-        for r in rosters:
-            if r["roster_id"] == mine["roster_id"]:
-                continue
-            their = [p for p in r["players"] if p not in (r.get("reserve") or []) and p in P]
-            tb = total(their)
-            for x in sorted([p for p in their if P[p].get("injury_status") not in ("Out", "IR")], key=lambda p: -tv(p))[:6]:
-                for k in (1, 2):
-                    for give in itertools.combinations(mine_ids, k):
-                        gm = total([p for p in mine_ids if p not in give] + [x]) - base
-                        gt = total([p for p in their if p != x] + list(give)) - tb
-                        if gm > 0.5 and gt >= 0:
-                            found.append(dict(owner=owner[r["roster_id"]], rec="%d-%d" % rec[r["roster_id"]], get=nm(x), give=[nm(p) for p in give], me=gm, them=gt))
-        found.sort(key=lambda f: -f["me"])
-        seen = set()
-        print(f"My lineup per-game talent: {base:.0f}. Gains under ~5 are noise early in the season.")
-        print("| Get | From (record) | Give | My gain | Their gain |\n|---|---|---|---|---|")
-        n = 0
-        for f in found:
-            if (f["owner"], f["get"]) in seen or n >= 12:
-                continue
-            seen.add((f["owner"], f["get"]))
-            n += 1
-            print(f"| {f['get']} | {f['owner']} ({f['rec']}) | {' + '.join(f['give'])} | +{f['me']:.1f} | +{f['them']:.1f} |")
+        print(f"My lineup per-game talent: {base:.0f}. Trade bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg.")
+        print("| Give | Get | From (record) | My gain | Their gain | Bot |\n|---|---|---|---|---|---|")
+        for f in best_offers[:25]:
+            print(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f} | +{f['them']:.1f} | {fair_s(f)} |")
         return
+
+    # new since the last scheduled run (scan.json in the Project)
+    sp_ = os.path.join(HERE, "scan.json")
+    SCAN = json.load(open(sp_)) if os.path.exists(sp_) else {}
+    prev_t, prev_a = set(SCAN.get("trades", [])), set(SCAN.get("adds", []))
+    tkey = lambda f: f"{f['owner']}|{'+'.join(f['give'])}|{'+'.join(f['get'])}"
+    for f in best_offers:
+        f["new"] = tkey(f) not in prev_t
+    for u in ups:
+        u["new"] = u["add"] not in prev_a
+    min_tg = CFG.get("min_trade_gain", 2.0)
+    for f in [f for f in best_offers if f["me"] >= min_tg][:5]:
+        actions.append(("9997", f"{'NEW ' if f['new'] else ''}trade idea: {' + '.join(f['give'])} to {f['owner']} for {' + '.join(f['get'])}: "
+                                f"+{f['me']:.1f} you / +{f['them']:.1f} them, bot {fair_s(f)}"))
+    actions.sort(key=lambda x: x[0])
 
     # ---- weekly scorecard: what was locked vs the best game of the week, and what the brief said at the time
     if args.review:
@@ -890,16 +1051,48 @@ def main():
     bench = [me[p] for p in me_ids if p not in starters]
     if bench:
         o += ["", "Bench: " + ", ".join(f"{b['name']} ({len(b['games'])} left, {b['pass_value']:.1f})" for b in sorted(bench, key=lambda b: -b["pass_value"]))]
-    o += ["", "## Upgrades: free agents"]
-    if ups:
-        o += ["| Add | Pos | Team | Games left | Week value | Per game | Drop | Gain | Claim |", "|---|---|---|---|---|---|---|---|---|"]
-        for u in ups[:6]:
-            o.append(f"| {u['add']} | {u['pos']} | {u['team']} | {u['left']} | {u['val']:.1f} | {u['mu']:.1f} | {u['drop']} | +{u['gain']:.1f} | {'waiver (team played today)' if u['waiver'] else 'free'} |")
+    o += ["", "## Trade ideas (pass the trade bot; best 9-man lineup gain for both sides)"]
+    tshow = best_offers[:5]
+    if tshow:
+        o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade.",
+              "| Give | Get | From (record) | You | Them | Bot | |", "|---|---|---|---|---|---|---|"]
+        for f in tshow:
+            o.append(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f} | +{f['them']:.1f} | {fair_s(f)} | {'NEW' if f['new'] else ''} |")
     else:
-        o.append("No free agent beats a current slot by more than half a point.")
-    o += ["", "## Trade targets (best per-game on other rosters)", "| Player | Pos | Team | Owner (record) | Per game | This week |", "|---|---|---|---|---|---|"]
-    for t in trade[:8]:
-        o.append(f"| {t['name']} | {t['pos']} | {t['team']} | {t['owner']} ({t['rec']}) | {t['mu']:.1f} | {t['val']:.1f} |")
+        o.append("No trade both improves your lineup and passes the bot right now.")
+    o += ["", f"## Free agents (top 5, always shown; {wpos_s})"]
+    # players who'd start for you (rest of season) or add 2+ this week come first; the rest are injury cover
+    fshow = sorted(ups, key=lambda u: (not (u["starts"] or u["gain"] >= CFG["min_fa_gain"]),
+                                       -max(u["gain"], u["ros_lineup"]), -u["ros_gain"]))[:5]
+    if fshow:
+        def fpg(u):
+            t = f"{u['this_fpg']:.1f} ({u['this_gp']}g)" if u["this_fpg"] is not None else "- (0g)"
+            return f"{u['mu']:.1f} · {t} / {u['last_fpg']:.1f}" if u["last_fpg"] is not None else f"{u['mu']:.1f} · {t} / -"
+
+        def rs(u):
+            if not u["starts"]:
+                return f"bench only ({u['ros_gain']:+.1f}/game vs your weakest bench)"
+            s = f"starts: {u['ros_lineup']:+.1f}/game"
+            return s + (f", drop {u['ros_drop']}" if u["ros_drop"] and u["ros_drop"] != u["drop"] else "")
+
+        o += ["| Add | Pos | Team | Games left | Per game: blend · this yr / last yr | This week | Rest of season | Drop | Claim | |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+        for u in fshow:
+            o.append(f"| {u['add']} | {u['pos']} | {u['team']} | {u['left']} | {fpg(u)} | {u['gain']:+.1f} | {rs(u)} | {u['drop']} | "
+                     f"{u['wlabel'] or 'free'} | {'NEW' if u['new'] else ''} |")
+        o.append("Per game: the blend the brief ranks on (last season counts as 5 games); last yr shows - under 10 games played. "
+                 "This week = gain to your best lineup this week. Rest of season = gain to your best 9-man lineup over the season "
+                 "(starts = he'd be in it, bench = injury cover only).")
+    else:
+        o.append("No healthy free agents pass the minutes filter.")
+    o += ["", f"## IR ({ir_free} of {ir_slots} slots free)"]
+    if ir_now:
+        o.append(f"- Qualify now (Out/Sus/DNR): {', '.join(ir_now)}")
+    if stash:
+        o.append("- Injured free agents worth stashing: " + "; ".join(f"{x['name']} ({x['pos']}, {x['team']}, {x['mu']:.1f}/game{': ' + x['note'] if x['note'] else ''})"
+                                                                     + (f" [{x['wlabel']}]" if x["wlabel"] else "") for x in stash[:3]))
+    if not ir_now and not stash:
+        o.append("- Nothing to do.")
     o += ["", "## Injuries (my roster)"]
     for r in inj_rows or []:
         dn = f"; miss chance next game {r['dnp_next']:.0%}" if r["dnp_next"] is not None else ""
@@ -958,11 +1151,15 @@ def main():
             win=(max(wp["p_best"], wp["p_ev"]) if wp and not wp.get("missing") else None),
             actions=[a for _, a in actions[:8]]))
         json.dump(CALLS, open(cp_, "w"), indent=1)
+        json.dump(dict(t=now.isoformat(timespec="minutes"), trades=[tkey(f) for f in best_offers[:10]], adds=[u["add"] for u in fshow]),
+                  open(sp_, "w"), indent=1)
         LJ["snapshots"] = snaps[-200:]
         LJ.setdefault("answers", answers)
         json.dump(LJ, open(lj_path, "w"), indent=1)
     json.dump(dict(week=week, now=now.isoformat(), actions=[a for _, a in actions], lock=lock_rows, changes=changes,
-                   upgrades=ups[:8], trade=trade[:10], injuries=inj_rows, warnings=WARN),
+                   upgrades=fshow, free_agents_checked=[dict(add=u["add"], gain=round(u["gain"], 1), ros_lineup=round(u["ros_lineup"], 1),
+                                                             starts=u["starts"], claim=u["wlabel"] or "free") for u in ups],
+                   waiver_priority=my_wpos, trade_ideas=best_offers[:5], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
               open(os.path.join(args.out, "brief.json"), "w"), indent=1, default=str)
     print(text)
 
