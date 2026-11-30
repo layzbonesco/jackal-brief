@@ -25,7 +25,9 @@ No git clone. The auto-mode classifier blocked `python3 brief.py` from a cloned 
 1. Make a working folder /home/claude/jackal-brief/. project_read these from the Project into it (state files missing = {}): jackal-brief/brief.py, config.json (both required; if either is missing, push "Jackal brief could not run: Project copy missing" and stop), then locks.json, lineup.json, calls.json, overrides.json, settings.json, docs.json, scan.json. Use project_read's local file output; do not retype or edit brief.py.
 2. Do not edit brief.py or config.json after reading them. If a file came back truncated or empty, push "Jackal brief could not run: Project copy unreadable" and stop.
 3. `python3 brief.py --selftest`, then `python3 brief.py --out out`. If either fails because of Sleeper or ESPN being unreachable or a crash, push "Jackal brief could not run: <why>" and stop.
-4. ALWAYS save lineup.json, calls.json and scan.json back to the Project (jackal-brief/lineup.json, jackal-brief/calls.json, jackal-brief/scan.json) right after the run, even if nothing else changed. lineup.json's snapshots decide which games can be locked; calls.json feeds the weekly scorecard; scan.json marks which trade ideas and free agents are NEW. Never drop lineup.json "answers".
+4. ALWAYS save lineup.json, calls.json and scan.json back to the Project (jackal-brief/lineup.json, jackal-brief/calls.json, jackal-brief/scan.json) right after the run, even if nothing else changed. lineup.json's snapshots decide which games can be locked; calls.json feeds the weekly scorecard; scan.json marks which trade ideas and free agents are NEW and when each was first seen. Never drop lineup.json "answers".
+5. Check the other brief tasks (PRD v7): call list_triggers and look at the other Jackal League tasks' last_run. Flag in the push if one FAILED, or is overdue: "Jackal League daily brief" last fired over 26 h ago, "weekend evening check" over 8 days ago, "Monday week-ahead preview" over 8 days ago. If list_triggers isn't available, skip this and say so in the doc tab.
+6. If "Do now" starts with "Last brief ran ... runs were missed", put that first in the push.
 
 ### If the classifier blocks the Project copy
 Do this only after a block message names brief.py or python3, and say so in the push.
@@ -38,6 +40,7 @@ If it still blocks, push "Jackal brief could not run: classifier blocked it" and
 Put these first in the push and in the doc tab:
 - "Do now" asks whether a player was starting when he scored -> "Was <name> starting when he scored <X> (<date>)?"
 - "Do now" asks for the opponent's locked total and/or his unlocked starters -> "What's <opponent>'s locked total, and who's still unlocked?"
+  (Before the opponent's first game of the week the brief uses 0 banked and all his starters open by itself, so it won't ask then.)
 When Asher answers (in that run's session or any session of this Project), record it and re-run:
 - start/bench -> lineup.json "answers": {"<name>": {"<US date of the game>": "start" | "bench"}}
 - opponent -> settings.json "opponent_total": {"<Monday of the US week>": <number>} and "opponent_open": {"<Monday>": [<names>]} ([] = fully locked)
@@ -53,6 +56,9 @@ These are the only state changes you may make without being asked. Save each fil
    - "Per game" shows the blend the brief ranks on, then this season (games) / last season. Last season "-" = under 10 games played.
    - "Rest of season" says "starts: +x/game" when he'd make the best 9-man lineup over the season, or "bench only" (injury cover) when he wouldn't. Players who'd start, or add +2 this week, are listed first.
    - "Claim" is "free" or "waiver (clears <Day HH:MM> NZ, approx.)" for players dropped in the last 2 days (from Sleeper transactions), or "waiver (team played today)". The header shows Asher's waiver priority (e.g. 9 of 10; reverse standings, no bidding). Always keep the waiver wording when you mention an add in the doc or the push.
+   Repeats (PRD v7): an idea stays in "Do now" for 2 days after it first appears, or again when its gain moves by 1.0+. After that it's listed under "Still open ... left out of the push": keep it in the doc tab, leave it out of the push. The trade table marks each idea NEW or "since <date>".
+   Stale injury notes (PRD v7): the brief ignores an ESPN note once the player has played since, once the game a one-game note names has been played, or once the weeks it stated have passed; open-ended notes over 14 days old drop to 60%. Each shows under Data warnings. When one says "Sleeper still lists him Out: check the news", web-search that player if he's a starter or likely swap-in.
+   Week ahead (PRD v7): on the Tuesday 08:01 run the "Week ahead" section usually appears (before the first game of the US week). Copy it into the tab right after Do now.
 5. TUESDAYS (NZ): also run `python3 brief.py --review` (last week's scorecard) and `--league`. Add a short section: the scorecard (locked vs best game, the advice at the time, season scored vs possible) and standings.
 6. Publish: docs.json maps a week's Monday (US date) to {"doc_id", "url"}. No doc for this week -> create "Jackal League 2 - Week <N> (<Mon DD Mon> - <Sun DD Mon> US)" with today's brief as its first tab and record it in docs.json (save back). Otherwise add a tab "<Day DD Mon>" (NZ date), placed first. Use the Claude Docs tools (load the docs skill or guide first, incl. topic.tabs). Open the doc with the Artifact tool.
    Tab, short and answer-first: Questions for Asher; Do now (NZ deadlines, most urgent first); Lock or pass (table); Lineup and upgrades (only changes worth acting on; waivers are reverse standings, no bidding); Trade ideas; Free agents; IR; Injuries and data warnings (which news pages you opened).
@@ -65,6 +71,13 @@ US weekend matinees tip about 05:00-07:00 NZ, before the daily run.
 3. Add a tab "<Day DD Mon> evening" (NZ date), placed first, to this week's doc (create it as in the daily run if missing): Questions for Asher; Before the morning; "everything else: see the 08:01 brief".
 4. Push (below). Nothing tipping before 08:01 -> "Nothing before the morning brief" + link.
 
+## Run type: week ahead (Monday evening, about an hour after the 17:59 NZ week close)
+The new US week hasn't started, so the brief shows "Week ahead" and runs win mode with the opponent at 0 banked. Sleeper may still show last week for a few hours; the brief detects this and uses the new week's matchup (a data warning says so).
+1. Setup.
+2. Check "Week ahead": games per player (4-game players), both lineups' games and expected points, win chance from the start, best adds for the week with waiver timing. Sanity-check the opponent named against the Sleeper app if the data warning about last week appears.
+3. Publish: the new week has no doc yet, so create "Jackal League 2 - Week <N> (<Mon DD Mon> - <Sun DD Mon> US)" with a first tab "<Day DD Mon> week ahead" and record it in docs.json (save back). Tab: Week ahead; Do now; Lineup; Free agents (with claim timing: a waiver claim placed tonight clears in about 2 days, so count only his games after that); Trade ideas.
+4. Push (below): opponent and win chance, my lineup's games vs his, the best 4-game or high-gain add with its claim timing, then the doc link.
+
 ## Push (every run type)
 PushNotification, status proactive, under 200 characters, wrapped in <routine_summary> tags: any question for Asher first, then the most urgent action with its NZ deadline, then the doc link. Always send one, even when there's nothing to do.
 Daily run: also name every trade idea and free-agent idea from "Do now" (gain +2 or more), shortest form ("Trade: George+Quickley→Johnson +4.4"), marking NEW ones and waiver claims ("Add Smith (waiver, clears Mon 18:04)"). If they don't all fit, give the count and the best one ("5 trade ideas, best: …; see doc").
@@ -74,3 +87,4 @@ Daily run: also name every trade idea and free-agent idea from "Do now" (gain +2
 - No games today -> say so and skip the lineup work.
 - The new league starts mid-season. Week numbers come from Sleeper (state/nba and the league's start week), not from counting from opening night.
 - Sleeper transactions unreachable -> the brief warns and falls back to "team played today" for waivers; say so if you recommend an add.
+- All-Star break: if Sleeper merges two NBA weeks into one fantasy week, the "Sleeper still shows last week" check could pick the wrong matchup on the second Monday. If that warning appears around the break, confirm the opponent in the app.

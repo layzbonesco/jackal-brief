@@ -54,6 +54,13 @@ Other scripts (not used by the daily runs):
   - this week: lineup gain with him in place of one of the 4 weakest bench players;
   - rest of season: gain to the best 9-man lineup on long-run values ("starts"), or "bench only" with his edge over the weakest bench player;
   - claim: "waiver (clears ... NZ)" if dropped under `waiver_clear_days` ago (Sleeper transactions), "waiver (team played today)", or free. The header shows the waiver priority.
+- **Reliability and freshness** (PRD v7):
+  - A gap of over 30 h since the last snapshot in lineup.json puts "runs were missed" first in Do now.
+  - ESPN injury notes expire. A note is ignored once he has played since, once the game a one-game note names has been played, or once the weeks it stated have passed. Open-ended notes over 14 days old drop to 60%. The trade bot's band still uses the raw note, as the bot does.
+- **Week ahead** (PRD v7): before the first game of the US week, the brief shows games per player (4-game players), both lineups' games and expected points, and the best adds with waiver timing.
+  - Win mode runs with the opponent at 0 banked and all his starters open, which is a fact before his first game.
+  - If Sleeper still shows last week, the next week's matchup is used.
+- **Repeats** (PRD v7): `scan.json` keeps when each idea was first seen. Ideas leave Do now (and the push) after `repeat_days` (2) unless their gain moves 1.0+.
 - **IR**: a "move X to IR" action when a rostered player qualifies and a slot is free; injured free agents worth stashing.
 - Data warnings (a failed feed, our score differing from Sleeper's by more than 0.5) are listed at the end of the brief.
 
