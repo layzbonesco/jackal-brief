@@ -4,7 +4,7 @@ The single source of instructions for every scheduled run. Each scheduled task's
 Change instructions here, not in the task prompts.
 
 League: Sleeper "Jackal League 2🔥", id 1424057836706516992, my display name iAshy, 10 teams, Lock-in mode, 2 IR slots (Out, Suspended, DNR). Asher is in New Zealand: every time in NZ time.
-(The first Jackal League, id 1407696869110358016, was cancelled by the commissioner on 7 Nov 2026 and restarted as this one. Its state is in jackal-brief/archive/.)
+(The first Jackal League, id 1407696869110358016, was cancelled by the commissioner on 7 Nov 2026 and restarted as this one. Its state was deleted on 30 Nov 2026.)
 
 ## Hard rules
 - READ-ONLY. Never change Asher's lineup, lock a score, add/drop or trade. He does those in the app.

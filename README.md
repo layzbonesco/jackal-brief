@@ -1,7 +1,7 @@
 # Jackal League daily brief (v2)
 
 Read-only tool for Asher's (iAshy) Sleeper NBA league "Jackal League 2🔥" (id 1424057836706516992).
-The first Jackal League (id 1407696869110358016) was cancelled and restarted on 7 Nov 2026; its state is archived in the Project under `jackal-brief/archive/`.
+The first Jackal League (id 1407696869110358016) was cancelled and restarted on 7 Nov 2026. Its state was deleted on 30 Nov 2026.
 It reads Sleeper and ESPN, scores players under the league's own scoring, and writes a lock / lineup / upgrade brief.
 It never changes anything in Sleeper: locks, lineups, adds and trades are done by hand in the app.
 
