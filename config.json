@@ -63,5 +63,8 @@
     "pass_score": 70,
     "safety_margin_ppg": 1.5
   },
-  "min_trade_their_gain": 0.5
+  "min_trade_their_gain": 0.5,
+  "realistic_bot_score": 85,
+  "realistic_their_gain": 1.0,
+  "painful_drop_fpg": 18.0
 }

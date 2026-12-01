@@ -45,6 +45,7 @@ When Asher answers (in that run's session or any session of this Project), recor
 - start/bench -> lineup.json "answers": {"<name>": {"<US date of the game>": "start" | "bench"}}
 - opponent -> settings.json "opponent_total": {"<Monday of the US week>": <number>} and "opponent_open": {"<Monday>": [<names>]} ([] = fully locked)
 - a lock he made -> locks.json {"<Monday>": {"<name>": {"score": <x>, "locked": "<NZ date>", "slot": "<slot>"}}}
+- a player a league-mate refused to trade, only if Asher asks to mark him untouchable -> settings.json "untouchable": {"<owner display name>": ["<Sleeper name>"]} (PRD v8; the brief then never asks for him)
 These are the only state changes you may make without being asked. Save each file back to the Project.
 
 ## Run type: daily (08:01 NZ)
@@ -52,6 +53,7 @@ These are the only state changes you may make without being asked. Save each fil
 2. Injuries come from the ESPN feed and Sleeper automatically. Only web-search a player when he is a starter or likely swap-in AND his status is Out, Doubtful, Questionable or Day-To-Day AND the ESPN note is older than a day or doesn't say which game. If news changes the picture, add to overrides.json ("dnp" = miss chance per game, optional "out_until" UTC, "note" with source and date), re-run, save overrides.json back. Remove stale overrides.
 3. Sanity-check "Do now". If you disagree with a call, say so and why; the model's threshold is usually right. "Close call" and "slot unknown" calls deserve a sentence.
 4. Every day the brief scans for improvements (PRD v5, v6): "Trade ideas" (every league-mate, RTiZZEL included; only trades that pass the trade bot's formula and give both sides a gain), "Free agents" (top 5 always) and "IR" (players who qualify, stash candidates). Copy all three sections into the doc tab. A trade idea that includes a player with a short Out tag may only fail the bot until the tag clears: say so if it matters.
+   Trade ideas (PRD v8, 1 Dec 2026): the table only lists REALISTIC ideas: bot 85+ (or within the bot's 1.5 ppg margin) and +1.0/game or more for them. Searched shapes: 1-for-1, 2-for-1, 1-for-2, 2-for-2. Each row has a "Their side" line: why it helps them (injured starter replaced, depth at the outgoing player's position, more players), who fills the slot their outgoing player held, who enters their best 9, who they'd drop (PAINFUL = he's in their best 9 or worth 18+/game), and their record and gain. Copy it into the doc tab. Ideas that pass the bot but miss the bar appear only on the "Stretch" line: doc tab only, never in the chat steps or the push.
    Free agents (PRD v6, 30 Nov 2026):
    - "Per game" shows the blend the brief ranks on, then this season (games) / last season. Last season "-" = under 10 games played.
    - "Rest of season" says "starts: +x/game" when he'd make the best 9-man lineup over the season, or "bench only" (injury cover) when he wouldn't. Players who'd start, or add +2 this week, are listed first.
@@ -92,6 +94,7 @@ Asher reads the briefs on his phone, often with no PC. Every run ends with a fin
 **Questions for you:** only if the brief asks (starting slot, opponent total). Say how to answer: "reply here: <format>".
 
 **Worth a look:** at most 3 lines, each shown in full on one line: NEW trade ideas, an add or claim (with waiver timing), an injury that changes a call.
+Trade lines (PRD v8) end with a short reason from their side: "Trade: NAW+Jerome→Acuff (DisRuptahhh) +1.7 you/+1.4 her, bot 96: fills Reed's spot, drop Grimes". Never list a Stretch idea here.
 
 Rules:
 - At most about 15 lines in total.

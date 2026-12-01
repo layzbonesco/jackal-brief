@@ -1005,9 +1005,76 @@ def main():
         ok = score >= bot_pass or abs(a - b) < bot_margin
         return ok, score, abs(a - b) < bot_margin and score < bot_pass
 
+    def plist(ids):
+        return [dict(pid=p, pos=P[p].get("fantasy_positions") or [], val=tv(p)) for p in ids if P.get(p, {}).get("fantasy_positions")]
+
     def total(ids):
-        pl = [dict(pid=p, pos=P[p].get("fantasy_positions") or [], val=tv(p)) for p in ids if P.get(p, {}).get("fantasy_positions")]
-        return best_lineup(slots, pl)[0]
+        return best_lineup(slots, plist(ids))[0]
+
+    def lineup_of(ids):
+        """{slot index: pid} for the best 9-man lineup of ids."""
+        pl = plist(ids)
+        return {i: pl[j]["pid"] for i, j in best_lineup(slots, pl)[1].items()}
+
+    # PRD v8: realistic bar on top of the bot's own PASS rules; untouchables (settings.json) are never asked for
+    real_bot, real_them = CFG.get("realistic_bot_score", 85), CFG.get("realistic_their_gain", 1.0)
+    UNTOUCH = {o: {norm(n) for n in ns} for o, ns in (CFG.get("untouchable") or {}).items()}
+    roster_cap = len(slots) + league["roster_positions"].count("BN")
+    painful_fpg = CFG.get("painful_drop_fpg", 18.0)
+    OUT_TAGS = ("Out", "IR", "Sus")
+
+    def is_out(pid):
+        e = espn_eff(pid) or {}
+        return P.get(pid, {}).get("injury_status") in OUT_TAGS or (e.get("status") or "").lower() == "out"
+
+    def drops_for(after_ids, n_extra):
+        """Lowest-value players a roster would cut to get back under the cap (PRD v8)."""
+        if n_extra <= 0:
+            return []
+        best9 = set(lineup_of(after_ids).values())
+        out = []
+        for p in sorted(after_ids, key=tv)[:n_extra]:
+            out.append(dict(name=nm(p), fpg=tv(p), painful=p in best9 or tv(p) >= painful_fpg))
+        return out
+
+    def their_side(r, give, get):
+        """Slot changes, drop and a reason line from the other team's side (PRD v8)."""
+        their = [p for p in r["players"] if p not in (r.get("reserve") or []) and p in P]
+        after = [p for p in their if p not in get] + list(give)
+        b, a = lineup_of(their), lineup_of(after)
+        # the slots the outgoing players held, and who fills them; then who enters/leaves the best 9 overall
+        changes = [f"{slots[i]}: {nm(b[i])} → {nm(a[i]) if i in a else 'empty'}" for i in range(len(slots)) if b.get(i) in get]
+        ins_ = [nm(p) for p in a.values() if p not in b.values()]
+        outs_ = [nm(p) for p in b.values() if p not in a.values() and p not in get]
+        if ins_:
+            changes.append("starting: " + ", ".join(ins_) + (" in, " + ", ".join(outs_) + " to bench" if outs_ else " in"))
+        drop = drops_for(after, len(after) - roster_cap)
+        my_after = [p for p in mine_ids if p not in give] + list(get)
+        my_drop = drops_for(my_after, len(my_after) - roster_cap)
+        why = []
+        hurt = [p for p in (r.get("starters") or []) if p in P and p in their and is_out(p) and p not in a.values()]
+        incoming_start = [p for p in give if p in a.values()]
+        if hurt and incoming_start:
+            why.append(f"healthy starter{'s' if len(incoming_start) > 1 else ''} while {', '.join(nm(p) for p in hurt[:2])} {'is' if len(hurt) == 1 else 'are'} out")
+        for p in get:
+            for pos in P[p].get("fantasy_positions") or []:
+                n_ = sum(1 for q in their if q not in get and pos in (P[q].get("fantasy_positions") or []))
+                if n_ >= 3:
+                    why.append(f"has depth at {pos} ({n_} others) to cover {nm(p)}")
+                    break
+        if len(give) > len(get):
+            why.append(f"{len(give)} players for {len(get)}: more depth")
+        return dict(changes=changes, drop=drop, my_drop=my_drop, why=why)
+
+    def pitch(f):
+        """One line from their side."""
+        parts = list(f["side"]["why"])
+        if f["side"]["changes"]:
+            parts.append("lineup " + "; ".join(f["side"]["changes"]))
+        d = f["side"]["drop"]
+        parts.append(("drop " + ", ".join(f"{x['name']} ({x['fpg']:.1f}{', PAINFUL' if x['painful'] else ''})" for x in d)) if d else "no drop needed")
+        parts.append(f"+{f['them']:.1f}/game for a {f['rec']} team")
+        return "; ".join(parts)
 
     healthy = lambda p: ros_dnp(p) < D["out_long"]  # long-term absences left out; short Out tags stay in
     mine_ids = [p for p in mine["players"] if p not in reserve and p in P]
@@ -1019,39 +1086,56 @@ def main():
             continue
         their = [p for p in r["players"] if p not in (r.get("reserve") or []) and p in P]
         tb = total(their)
-        top = sorted([p for p in their if healthy(p)], key=lambda p: -tv(p))[:6]
+        no_ask = UNTOUCH.get(owner[r["roster_id"]], set())
+        top = sorted([p for p in their if healthy(p) and norm(nm(p)) not in no_ask], key=lambda p: -tv(p))[:6]
         shapes = [((g,), (x,)) for x in top for g in tradable]
         shapes += [(g, (x,)) for x in top for g in itertools.combinations(tradable, 2)]
         shapes += [((g,), xs) for xs in itertools.combinations(top, 2) for g in tradable]
+        shapes += [(g, xs) for xs in itertools.combinations(top, 2) for g in itertools.combinations(tradable, 2)]  # PRD v8: 2-for-2
         for give, get in shapes:
+            ok, score, by_margin = bot_check(give, get)  # cheapest test first
+            if not ok:
+                continue
             gm = total([p for p in mine_ids if p not in give] + list(get)) - base
             if gm <= 0.5:
                 continue
             gt = total([p for p in their if p not in get] + list(give)) - tb
             if gt < CFG.get("min_trade_their_gain", 0.5):  # they need a reason to say yes
                 continue
-            ok, score, by_margin = bot_check(give, get)
-            if not ok:
-                continue
             offers.append(dict(owner=owner[r["roster_id"]], rec="%d-%d" % rec[r["roster_id"]], give=[nm(p) for p in give],
-                               get=[nm(p) for p in get], me=gm, them=gt, score=score, margin=by_margin))
-    offers.sort(key=lambda f: -f["me"])
-    best_offers, seen = [], set()
-    for f in offers:  # one row per (team, what I get), best version first
+                               get=[nm(p) for p in get], me=gm, them=gt, score=score, margin=by_margin,
+                               realistic=(by_margin or score >= real_bot) and gt >= real_them, _r=r, _give=give, _get=get))
+    offers.sort(key=lambda f: (not f["realistic"], -f["me"]))
+    best_offers, stretch, seen = [], [], set()
+    for f in offers:  # one row per (team, what I get), best realistic version first
         k = (f["owner"], tuple(f["get"]))
         if k in seen:
             continue
         seen.add(k)
-        best_offers.append(f)
+        (best_offers if f["realistic"] else stretch).append(f)
+    for f in best_offers[:10] + stretch[:5]:
+        f["side"] = their_side(f.pop("_r"), f.pop("_give"), f.pop("_get"))
+        f["pitch"] = pitch(f)
+    for f in best_offers + stretch:
+        for k_ in ("_r", "_give", "_get"):
+            f.pop(k_, None)
 
     def fair_s(f):
         return "PASS (margin)" if f["margin"] else f"{f['score']:.0f}"
 
+    def my_drop_s(f):
+        d = f.get("side", {}).get("my_drop") or []
+        return (" (you drop " + ", ".join(x["name"] for x in d) + ")") if d else ""
+
     if args.trades:
-        print(f"My lineup per-game talent: {base:.0f}. Trade bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg.")
-        print("| Give | Get | From (record) | My gain | Their gain | Bot |\n|---|---|---|---|---|---|")
-        for f in best_offers[:25]:
-            print(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f} | +{f['them']:.1f} | {fair_s(f)} |")
+        print(f"My lineup per-game talent: {base:.0f}. Trade bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. "
+              f"Realistic: bot {real_bot}+ (or margin) and them +{real_them:.1f}/game.")
+        print("\n## Realistic\n| Give | Get | From (record) | My gain | Their gain | Bot | Their side |\n|---|---|---|---|---|---|---|")
+        for f in best_offers[:10]:
+            print(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f}{my_drop_s(f)} | +{f['them']:.1f} | {fair_s(f)} | {f.get('pitch', '')} |")
+        print("\n## Stretch (bot passes, unlikely accepted)\n| Give | Get | From | Me | Them | Bot |\n|---|---|---|---|---|---|")
+        for f in stretch[:5]:
+            print(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} | +{f['me']:.1f} | +{f['them']:.1f} | {fair_s(f)} |")
         return
 
     # new since the last scheduled run (scan.json in the Project)
@@ -1082,7 +1166,7 @@ def main():
         f["fresh"], f["since"] = fresh("trade:" + tkey(f), f["me"], tkey(f) in prev_t)
     for f in [f for f in best_offers if f["me"] >= min_tg][:5]:
         txt = (f"{'NEW ' if f['new'] else ''}trade idea: {' + '.join(f['give'])} to {f['owner']} for {' + '.join(f['get'])}: "
-               f"+{f['me']:.1f} you / +{f['them']:.1f} them, bot {fair_s(f)}")
+               f"+{f['me']:.1f} you{my_drop_s(f)} / +{f['them']:.1f} them, bot {fair_s(f)}. Their side: {f.get('pitch', '')}")
         if f["fresh"]:
             actions.append(("9997", txt))
         else:
@@ -1258,16 +1342,19 @@ def main():
     bench = [me[p] for p in me_ids if p not in starters]
     if bench:
         o += ["", "Bench: " + ", ".join(f"{b['name']} ({len(b['games'])} left, {b['pass_value']:.1f})" for b in sorted(bench, key=lambda b: -b["pass_value"]))]
-    o += ["", "## Trade ideas (pass the trade bot; best 9-man lineup gain for both sides)"]
+    o += ["", f"## Trade ideas (realistic: bot {real_bot}+ and them +{real_them:.1f}/game; best 9-man lineup gain for both sides)"]
     tshow = best_offers[:5]
     if tshow:
         o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade.",
-              "| Give | Get | From (record) | You | Them | Bot | |", "|---|---|---|---|---|---|---|"]
+              "| Give | Get | From (record) | You | Them | Bot | Their side | |", "|---|---|---|---|---|---|---|---|"]
         for f in tshow:
-            o.append(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f} | +{f['them']:.1f} | {fair_s(f)} | "
-                     f"{'NEW' if f['new'] else 'since ' + f['since'].astimezone(NZ).strftime('%d %b')} |")
+            o.append(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f}{my_drop_s(f)} | +{f['them']:.1f} | {fair_s(f)} | "
+                     f"{f.get('pitch', '')} | {'NEW' if f['new'] else 'since ' + f['since'].astimezone(NZ).strftime('%d %b')} |")
     else:
-        o.append("No trade both improves your lineup and passes the bot right now.")
+        o.append("No realistic trade right now (bot passes plus a real gain for them).")
+    if stretch:
+        o.append("Stretch (bot passes, unlikely accepted; never in the push): " + "; ".join(
+            f"{' + '.join(f['give'])} for {' + '.join(f['get'])} ({f['owner']}, +{f['me']:.1f} you / +{f['them']:.1f} them, bot {fair_s(f)})" for f in stretch[:3]))
     o += ["", f"## Free agents (top 5, always shown; {wpos_s})"]
     # players who'd start for you (rest of season) or add 2+ this week come first; the rest are injury cover
     fshow = sorted(ups, key=lambda u: (not (u["starts"] or u["gain"] >= CFG["min_fa_gain"]),
@@ -1367,7 +1454,7 @@ def main():
     json.dump(dict(week=week, now=now.isoformat(), actions=[a for _, a in actions], lock=lock_rows, changes=changes,
                    upgrades=fshow, free_agents_checked=[dict(add=u["add"], gain=round(u["gain"], 1), ros_lineup=round(u["ros_lineup"], 1),
                                                              starts=u["starts"], claim=u["wlabel"] or "free") for u in ups],
-                   waiver_priority=my_wpos, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
+                   waiver_priority=my_wpos, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stretch=stretch[:3], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
               open(os.path.join(args.out, "brief.json"), "w"), indent=1, default=str)
     print(text)
 
