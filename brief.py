@@ -977,13 +977,26 @@ def main():
         return tvc[pid]
 
     def band(pid):
-        """Trade bot injury band (REVIEW-2026-11-25): long-term out 0.1, out for weeks 0.45, out 0.45, day-to-day 0.9."""
+        """Trade bot injury band (REVIEW-2026-11-25; one-game rule CHANGE-2026-12-01): long-term out 0.1, out for weeks
+        or unclear 0.45, one-game Out (a note naming one day or "tonight", or Sleeper body part "Rest") 0.9, an Out note
+        he has played since 1.0, day-to-day 0.9."""
         e = espn_raw.get(norm(nm(pid))) or {}
         st, c = (e.get("status") or "").lower(), (e.get("comment") or "").lower()
         sl = P.get(pid, {}).get("injury_status")
         if st == "out" or sl in ("Out", "IR", "Sus"):
             if any(w in c for w in ("season", "surgery", "indefinitely", "extended", "expected to miss")) or sl == "IR":
                 return 0.1
+            if st == "out" and e.get("d_et"):
+                played = [dt.date.fromisoformat(g["date"]) for g in glog.get(pid, []) if g["min"] > 0]
+                if any(d > e["d_et"] for d in played):
+                    return 1.0  # the note is out of date: he has played since
+                one_game = (note_weeks(c) is None and not any(w in c for w in LONG_DECAY)
+                            and (any(d in c for d in DAYS) or "tonight" in c)
+                            and not any(w in c for w in ("not return", "won't return", "exited", "left the game")))
+                if one_game:
+                    return 0.9
+            if (P.get(pid, {}).get("injury_body_part") or "").lower() == "rest":
+                return 0.9
             return 0.45
         if st in ("day-to-day", "questionable", "doubtful") or sl in ("DTD", "GTD", "Questionable", "Doubtful"):
             return 0.9
