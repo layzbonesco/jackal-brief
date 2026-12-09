@@ -66,5 +66,10 @@
   "min_trade_their_gain": 0.5,
   "realistic_bot_score": 85,
   "realistic_their_gain": 1.0,
-  "painful_drop_fpg": 18.0
+  "painful_drop_fpg": 18.0,
+  "minutes_absence_games": 3,
+  "minutes_flag_ratio": 0.75,
+  "minutes_ramp": 3,
+  "minutes_max_games_back": 5,
+  "proj_alarm_ratio": 0.3
 }

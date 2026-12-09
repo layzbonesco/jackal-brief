@@ -243,8 +243,45 @@ def note_effect(comment, note_date, today, played_dates, team_done_dates, status
     return "apply", ""
 
 
+# ---------- minutes-aware values (PRD v9) ----------
+def games_back(played_dates, team_dates, absence):
+    """Dates he has played since his most recent run of `absence`+ team games in a row without minutes.
+    None if there was no such run (or he hasn't played since it). Both lists are US dates of games already played."""
+    played = set(played_dates)
+    run, back, found = 0, [], False
+    for d in sorted(team_dates):
+        if d in played:
+            if run >= absence:
+                back, found = [], True
+            if found:
+                back.append(d)
+            run = 0
+        else:
+            run += 1
+    return back if found and back else None
+
+
+def minutes_expected(mins_back, base, ratio, ramp, max_back):
+    """Expected minutes next game for a player back from an absence, or None when he isn't flagged.
+    Flagged while every game back is under ratio x base and he has played fewer than max_back games back.
+    Expected = average of his last 3 games back + one ramp step, capped at base."""
+    if not mins_back or not base or len(mins_back) >= max_back or any(m >= ratio * base for m in mins_back):
+        return None
+    recent = mins_back[-3:]
+    return min(base, sum(recent) / len(recent) + ramp)
+
+
 def selftest():
     D_ = dt.date
+    # PRD v9: minutes
+    td = [f"2026-11-{d:02d}" for d in range(1, 21, 2)]  # team games on odd days
+    okm = (games_back(td[:3] + td[7:], td, 3) == td[7:]  # missed 4 in a row, then 3 games back
+           and games_back(td, td, 3) is None  # never missed
+           and games_back(td[:5] + td[6:], td, 3) is None  # one missed game is not an absence
+           and abs(minutes_expected([13.2, 14.0], 33.2, 0.75, 3, 5) - 16.6) < 0.01  # KPJ, 10 Dec
+           and minutes_expected([13.2, 30.0], 33.2, 0.75, 3, 5) is None  # a full-minutes game clears the flag
+           and minutes_expected([10, 10, 10, 10, 10], 33.2, 0.75, 3, 5) is None)  # 5 games back clears it
+    print(f"selftest: minutes flag (absence, clear, ramp): {'OK' if okm else 'FAIL'}")
     cases = [  # (comment, note date, today, played, team done, want[, ESPN status])
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 24), [], set(), "expired"),
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 22), [], set(), "apply"),
@@ -295,7 +332,7 @@ def selftest():
     ok4 = abs(w["p_best"] - 0.5) < 0.02 and abs(w["opp_mean"] - 120.0) < 0.3
     print(f"selftest: opponent open starter -> win {w['p_best']:.3f} (want about 0.5), his expected final {w['opp_mean']:.1f}: "
           f"{'OK' if ok4 else 'FAIL'}")
-    return ok0 and ok and ok2 and ok3 and ok4
+    return okm and ok0 and ok and ok2 and ok3 and ok4
 
 
 # ---------------- lineup assignment (Hungarian, min cost) ----------------
@@ -463,6 +500,11 @@ def main():
             glog[r["player_id"]].append(dict(date=r["date"], min=st.get("min", 0) or 0, fp=round(fp(st), 2), team=r.get("team")))
     for pid in glog:
         glog[pid].sort(key=lambda g: g["date"])
+    team_dates = collections.defaultdict(set)  # PRD v9: US dates each team has played (anyone with minutes)
+    for gs in glog.values():
+        for g in gs:
+            if g["min"] > 0 and g.get("team"):
+                team_dates[g["team"]].add(g["date"])
     # Sleeper's state week can lag the calendar for a few hours after the week closes (the Monday-evening NZ run):
     # if this US week's days belong to Sleeper's next week, use that week's matchups (PRD v7)
     # (Sleeper's stats feed has no rows for a week that hasn't started, so the test is: every game in Sleeper's
@@ -473,19 +515,21 @@ def main():
         WARN.append(f"Sleeper still shows last week; using week {week} matchups (the new week hasn't started)")
 
     # ---- prior: last season's per-game FP, else this season's projection, else a flat baseline
-    prior, last_fpg = {}, {}  # last_fpg: real last-season FP/game only (never a projection), for display
+    prior, last_fpg, last_min = {}, {}, {}  # last_fpg: real last-season FP/game only (never a projection), for display
     last = soft(SLEEPER2 + f"stats/nba/{int(season) - 1}?season_type=regular", [], "Sleeper last-season stats")
     for r in last:
         st = r.get("stats") or {}
         gp = st.get("gp") or 0
         if gp >= CFG["prior_min_gp"]:
             prior[r["player_id"]] = last_fpg[r["player_id"]] = fp(st) / gp
+            if st.get("sp"):
+                last_min[r["player_id"]] = st["sp"] / 60 / gp  # PRD v9 baseline minutes
     proj = soft(SLEEPER + f"projections/nba/regular/{season}", {}, "Sleeper projections")
     for pid, st in proj.items():
         if pid not in prior and st and st.get("pts"):
             prior[pid] = fp(st) / (st.get("gp") or 1)
 
-    def model(pid):
+    def model_raw(pid):
         xs = [g["fp"] for g in glog.get(pid, []) if g["min"] > 0]
         pm = prior.get(pid, CFG["baseline_fp"])
         k = CFG["prior_weight_games"]
@@ -494,6 +538,48 @@ def main():
         ss = k * sd0 ** 2 + sum((x - mu) ** 2 for x in xs)
         sd = max(CFG["min_sd"], math.sqrt(ss / (k + len(xs))))
         return mu, sd, len(xs), pm
+
+    mins_cache = {}
+
+    def mins_info(pid):
+        """PRD v9: expected minutes for a player back from an absence (or with a manual "minutes" override).
+        None when his value needs no minutes adjustment."""
+        if pid in mins_cache:
+            return mins_cache[pid]
+        info = None
+        gl_ = [g for g in glog.get(pid, []) if g["min"] > 0]
+        o = OV.get(nm(pid)) or {}
+        ov_min = o.get("minutes") if (o.get("minutes") and (not o.get("minutes_until") or now.isoformat() < o["minutes_until"])) else None
+        team = P.get(pid, {}).get("team")
+        back = games_back([g["date"] for g in gl_], team_dates.get(team, set()), CFG.get("minutes_absence_games", 3)) if gl_ else None
+        before = [g["min"] for g in gl_ if not back or g["date"] < back[0]]
+        base = last_min.get(pid) or (sum(before) / len(before) if before else None)
+        if base:
+            if ov_min:
+                exp = min(base, float(ov_min))
+                info = dict(exp=exp, base=base, recent=None, source="override", note=o.get("note", ""))
+            elif back:
+                mb = [g["min"] for g in gl_ if g["date"] in set(back)]
+                exp = minutes_expected(mb, base, CFG.get("minutes_flag_ratio", 0.75), CFG.get("minutes_ramp", 3),
+                                       CFG.get("minutes_max_games_back", 5))
+                if exp is not None:
+                    info = dict(exp=exp, base=base, recent=sum(mb[-3:]) / len(mb[-3:]), games_back=len(mb), source="flag")
+        mins_cache[pid] = info
+        return info
+
+    def model(pid, mode="week"):
+        """mode "week": this week's value (minutes-adjusted); "ros": rest of season (halfway back to normal minutes);
+        "raw": unadjusted (the trade-bot replica, which must match the real bot)."""
+        mu, sd, n, pm = model_raw(pid)
+        mi = mins_info(pid) if mode != "raw" else None
+        if not mi:
+            return mu, sd, n, pm
+        gl_ = [g for g in glog.get(pid, []) if g["min"] > 0]
+        k = CFG["prior_weight_games"]
+        fpm = (k * pm + sum(g["fp"] for g in gl_)) / (k * mi["base"] + sum(g["min"] for g in gl_))  # FP per minute, blended
+        m = mi["exp"] if mode == "week" else (mi["exp"] + mi["base"]) / 2
+        mu2 = fpm * m
+        return mu2, max(CFG["min_sd"], sd * mu2 / mu) if mu > 0 else sd, n, pm
 
     # ---- injuries: ESPN feed + Sleeper status + manual overrides
     espn_raw = {}  # every note as ESPN has it (the trade bot's band uses these, as the bot does)
@@ -795,7 +881,7 @@ def main():
         fa.append(player(pid))
     def ros(pid):
         """Rest-of-season value per game: blended mean x chance he plays (injury notes and overrides)."""
-        return model(pid)[0] * (1 - ros_dnp(pid))
+        return model(pid, "ros")[0] * (1 - ros_dnp(pid))
 
     fa.sort(key=lambda r: -r["pass_value"])
     cand_fa = fa[:20] + [r for r in sorted(fa, key=lambda r: -ros(r["pid"]))[:10] if r not in fa[:20]]
@@ -973,7 +1059,7 @@ def main():
     def tv(pid):
         """Lineup value per game: blended mean x chance he plays."""
         if pid not in tvc:
-            tvc[pid] = model(pid)[0] * (1 - ros_dnp(pid))
+            tvc[pid] = model(pid, "ros")[0] * (1 - ros_dnp(pid))
         return tvc[pid]
 
     def band(pid):
@@ -1004,13 +1090,13 @@ def main():
 
     all_rostered = [p for p in rostered if p in P and P[p].get("fantasy_positions")]
     n_start = len(rosters) * len(slots)
-    ranked = sorted((model(p)[0] for p in all_rostered), reverse=True)
+    ranked = sorted((model(p, "raw")[0] for p in all_rostered), reverse=True)  # bot replica: unadjusted (PRD v9)
     BOT_R = ranked[n_start - 1] if len(ranked) >= n_start else (ranked[-1] if ranked else 19.0)
     BOT = CFG.get("trade_bot", {})
     bot_pass, bot_margin = BOT.get("pass_score", 70), BOT.get("safety_margin_ppg", 1.5)
 
     def bot_value(pid):
-        return max(0.0, model(pid)[0] - BOT_R) * band(pid)
+        return max(0.0, model(pid, "raw")[0] - BOT_R) * band(pid)
 
     def bot_check(give, get):
         a, b = sum(bot_value(p) for p in give), sum(bot_value(p) for p in get)
@@ -1316,6 +1402,44 @@ def main():
                 f"{u['add']} ({u['pos']}, {u['left']} games, {u['gain']:+.1f}"
                 + (f", {u['wlabel']}, {u['left_after_clear']} games after he clears" if u["waiver"] else ", free now") + ")" for u in wk_fa))
 
+    # ---- minutes flags and the Sleeper projection alarm (PRD v9)
+    def min_tag(pid):
+        mi = mins_info(pid)
+        if not mi:
+            return ""
+        return f"min {mi['exp']:.0f} (override)" if mi["source"] == "override" else f"min {mi['recent']:.1f} vs {mi['base']:.1f}"
+
+    by_nm = {nm(p): p for p in rostered if p in P}
+    in_trades = {by_nm[n_] for f in best_offers[:5] for n_ in f["give"] + f["get"] if n_ in by_nm}
+    minutes_flags = []
+    for pid in list(dict.fromkeys(me_ids + sorted(in_trades))):
+        mi = mins_info(pid)
+        if not mi:
+            continue
+        raw, wk_, ros_ = model(pid, "raw")[0], model(pid)[0], model(pid, "ros")[0]
+        why = (f"minutes override {mi['exp']:.0f} ({mi.get('note') or 'overrides.json'})" if mi["source"] == "override" else
+               f"back from an absence on {mi['recent']:.1f} min vs {mi['base']:.1f} usual ({mi['games_back']} game{'s' if mi['games_back'] > 1 else ''} back)")
+        minutes_flags.append(dict(name=nm(pid), raw=raw, week=wk_, ros=ros_, exp=mi["exp"], base=mi["base"], source=mi["source"]))
+        WARN.append(f"{nm(pid)}: {why}: valued {wk_:.1f}/game this week (unadjusted {raw:.1f}), {ros_:.1f} rest of season"
+                    + ("" if pid in me_ids else " (in a trade idea)"))
+    proj_alarms = []
+    pj_rows = soft(SLEEPER2 + f"projections/nba/{season}/{week}?season_type=regular", [], "Sleeper per-game projections")
+    pj = {(r["player_id"], r["date"]): fp(r["stats"]) for r in pj_rows or [] if r.get("stats") and r.get("date")}
+    a_ratio = CFG.get("proj_alarm_ratio", 0.30)
+    recs = {r["pid"]: r for r in list(me.values()) + fa}
+    fs_ids = [u["pid"] for u in sorted(ups, key=lambda u: (not (u["starts"] or u["gain"] >= CFG["min_fa_gain"]),
+                                                          -max(u["gain"], u["ros_lineup"]), -u["ros_gain"]))[:5]]  # = fshow below
+    for pid in list(dict.fromkeys(me_ids + fs_ids)):
+        r = recs.get(pid)
+        if not r or not r["games"]:
+            continue
+        g0 = r["games"][0]
+        x = pj.get((pid, g0["day"]))
+        if x is not None and x < (1 - a_ratio) * r["mu"]:
+            proj_alarms.append(dict(name=r["name"], proj=x, mu=r["mu"], tip=r["next_tip"], starter=pid in starters))
+            WARN.append(f"{r['name']}: Sleeper projects {x:.1f} for his {r['next_tip']} NZ game, the brief uses {r['mu']:.1f}: "
+                        f"check minutes/news{' (starter)' if pid in starters else ''}")
+
     # ---- write outputs
     now_nz = now.astimezone(NZ)
     o = []
@@ -1345,7 +1469,7 @@ def main():
                 o.append(f"| {s} | **EMPTY** | | 0 | 0 | |")
             continue
         v = LOCKS[r["name"]]["score"] if pid in locked_pids else r["val"]
-        o.append(f"| {s} | {r['name']} | {r['inj']['sleeper'] or ''} | {'-' if pid in locked_pids else len(r['games'])} | {v:.1f} | {'locked' if pid in locked_pids else ('live' if r['live'] else '')} |")
+        o.append(f"| {s} | {r['name']} | {' '.join(x for x in (r['inj']['sleeper'] or '', min_tag(pid)) if x)} | {'-' if pid in locked_pids else len(r['games'])} | {v:.1f} | {'locked' if pid in locked_pids else ('live' if r['live'] else '')} |")
     if changes:
         tag = "Suggested" if opt_total - cur_total >= CFG["min_lineup_gain"] else f"Marginal (under {CFG['min_lineup_gain']:.0f} pts, optional)"
         if wp and wp.get("lineup") and wp["lineup"]["p"] < max(wp["p_best"], wp["p_ev"]) - CFG["winprob_min_gain"]:
@@ -1354,7 +1478,8 @@ def main():
         o.append("Slot layout after: " + ", ".join(moves))
     bench = [me[p] for p in me_ids if p not in starters]
     if bench:
-        o += ["", "Bench: " + ", ".join(f"{b['name']} ({len(b['games'])} left, {b['pass_value']:.1f})" for b in sorted(bench, key=lambda b: -b["pass_value"]))]
+        o += ["", "Bench: " + ", ".join(f"{b['name']} ({len(b['games'])} left, {b['pass_value']:.1f}{', ' + min_tag(b['pid']) if min_tag(b['pid']) else ''})"
+                                         for b in sorted(bench, key=lambda b: -b["pass_value"]))]
     o += ["", f"## Trade ideas (realistic: bot {real_bot}+ and them +{real_them:.1f}/game; best 9-man lineup gain for both sides)"]
     tshow = best_offers[:5]
     if tshow:
@@ -1467,7 +1592,7 @@ def main():
     json.dump(dict(week=week, now=now.isoformat(), actions=[a for _, a in actions], lock=lock_rows, changes=changes,
                    upgrades=fshow, free_agents_checked=[dict(add=u["add"], gain=round(u["gain"], 1), ros_lineup=round(u["ros_lineup"], 1),
                                                              starts=u["starts"], claim=u["wlabel"] or "free") for u in ups],
-                   waiver_priority=my_wpos, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stretch=stretch[:3], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
+                   waiver_priority=my_wpos, minutes_flags=minutes_flags, proj_alarms=proj_alarms, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stretch=stretch[:3], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
               open(os.path.join(args.out, "brief.json"), "w"), indent=1, default=str)
     print(text)
 
