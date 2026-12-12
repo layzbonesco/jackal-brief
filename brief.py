@@ -514,6 +514,8 @@ def main():
     ap.add_argument("--league", action="store_true")
     ap.add_argument("--trades", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--bot-check", nargs=2, metavar=("SIDE_A", "SIDE_B"),
+                    help='the trade bot replica on one trade: names joined with "+", e.g. "Paul George+Donovan Clingan" "Alperen Sengun"')
     ap.add_argument("--review", nargs="?", const="last", help="scorecard for a past week (Monday US date, default last week)")
     ap.add_argument("--out", default=os.path.join(HERE, "out"))
     args = ap.parse_args()
@@ -1296,28 +1298,39 @@ def main():
         return tvc[pid]
 
     def band(pid):
-        """Trade bot injury band (REVIEW-2026-11-25; one-game rule CHANGE-2026-12-01): long-term out 0.1, out for weeks
-        or unclear 0.45, one-game Out (a note naming one day or "tonight", or Sleeper body part "Rest") 0.9, an Out note
-        he has played since 1.0, day-to-day 0.9."""
+        """Trade bot injury band, matching jackalbot evaluator.injury_band_value at a672620 (CHANGE-2026-12-13):
+        ESPN's status, note and date over Sleeper's (Sleeper's notes are one word and undated). A player Sleeper doesn't
+        list as out whose note says day-to-day / cleared / questionable / probable counts 0.9. Then: Sleeper IR 0.1,
+        long-term words 0.1, a note he has played since 1.0, weeks/months 0.45, one game (named day, "tonight", body
+        part Rest) 0.9, other Out/Sus/DNR 0.45; day-to-day statuses or notes 0.9; else 1.0."""
+        p_ = P.get(pid, {})
         e = espn_raw.get(norm(nm(pid))) or {}
-        st, c = (e.get("status") or "").lower(), (e.get("comment") or "").lower()
-        sl = P.get(pid, {}).get("injury_status")
-        if st == "out" or sl in ("Out", "IR", "Sus"):
-            if any(w in c for w in ("season", "surgery", "indefinitely", "extended", "expected to miss")) or sl == "IR":
+        sl = (p_.get("injury_status") or "").upper()
+        st = (e.get("status") or "").upper() if e else sl
+        c = (e.get("comment") or "").lower() if e else (p_.get("injury_notes") or "").lower()
+        note_d = e.get("d_et") if e else None
+        part = (p_.get("injury_body_part") or "").lower()
+        out_like = ("OUT", "IR", "SUS", "DNR")
+        if sl not in out_like and any(w in c for w in ("day-to-day", "cleared", "questionable", "probable")):
+            return 0.9
+        if st == "OUT" or sl in out_like:
+            if sl == "IR" or any(w in c for w in ("season", "surgery", "indefinitely", "extended", "expected to miss")):
                 return 0.1
-            if st == "out" and e.get("d_et"):
-                played = [dt.date.fromisoformat(g["date"]) for g in glog.get(pid, []) if g["min"] > 0]
-                if any(d > e["d_et"] for d in played):
-                    return 1.0  # the note is out of date: he has played since
-                one_game = (note_weeks(c) is None and not any(w in c for w in LONG_DECAY)
-                            and (any(d in c for d in DAYS) or "tonight" in c)
-                            and not any(w in c for w in ("not return", "won't return", "exited", "left the game")))
-                if one_game:
-                    return 0.9
-            if (P.get(pid, {}).get("injury_body_part") or "").lower() == "rest":
+            played = [dt.date.fromisoformat(g["date"]) for g in glog.get(pid, []) if g["min"] > 0]
+            if note_d and played and max(played) > note_d:
+                return 1.0  # the note is spent: he has played since
+            if "week" in c or "month" in c:
+                return 0.45
+            one_game = (st == "OUT" and c and not any(w in c for w in ("season", "surgery", "indefinitely", "extended",
+                                                                         "expected to miss", "week", "month"))
+                        and any(d in c for d in DAYS + ["tonight"])
+                        and not any(w in c for w in ("not return", "won\u2019t return", "won't return", "exited", "left the game")))
+            if one_game or part == "rest":
                 return 0.9
             return 0.45
-        if st in ("day-to-day", "questionable", "doubtful") or sl in ("DTD", "GTD", "Questionable", "Doubtful"):
+        if st in ("DTD", "GTD", "QUESTIONABLE", "DOUBTFUL", "DAY-TO-DAY") or sl in ("DTD", "GTD", "QUESTIONABLE", "DOUBTFUL"):
+            return 0.9
+        if c and any(w in c for w in ("day-to-day", "day to day", "questionable", "dtd", "gtd", "doubtful")):
             return 0.9
         return 1.0
 
@@ -1327,6 +1340,7 @@ def main():
     BOT_R = ranked[n_start - 1] if len(ranked) >= n_start else (ranked[-1] if ranked else 19.0)
     BOT = CFG.get("trade_bot", {})
     bot_pass, bot_margin = BOT.get("pass_score", 70), BOT.get("safety_margin_ppg", 1.5)
+    bot_cap = BOT.get("max_gap_ppg")  # CHANGE-2026-12-13: sides further apart than this FAIL whatever the score
 
     def bot_value(pid):
         return max(0.0, model(pid, "raw")[0] - BOT_R) * band(pid)
@@ -1334,8 +1348,34 @@ def main():
     def bot_check(give, get):
         a, b = sum(bot_value(p) for p in give), sum(bot_value(p) for p in get)
         score = 100 * min(a, b) / max(a, b) if max(a, b) > 0 else 100.0
-        ok = score >= bot_pass or abs(a - b) < bot_margin
-        return ok, score, abs(a - b) < bot_margin and score < bot_pass
+        if abs(a - b) < bot_margin:  # the bot's order: safety margin, then the cap, then the score
+            return True, score, score < bot_pass
+        if bot_cap is not None and abs(a - b) > bot_cap:
+            return False, score, False
+        return score >= bot_pass, score, False
+
+    if args.bot_check:  # side-by-side with /trade (CHANGE-2026-12-13)
+        by_n = {norm(nm(p)): p for p in rostered if p in P}
+        sides = []
+        for side in args.bot_check:
+            ids = []
+            for n_ in side.split("+"):
+                pid = by_n.get(norm(n_))
+                if not pid:
+                    print(f"not found on any roster: {n_.strip()}")
+                    return
+                ids.append(pid)
+            sides.append(ids)
+        a_, b_ = (sum(bot_value(p) for p in s_) for s_ in sides)
+        ok, score, margin = bot_check(*sides)
+        for s_ in sides:
+            for p in s_:
+                print(f"{nm(p)}: {model(p, 'raw')[0]:.2f} ppg - R {BOT_R:.2f}, x{band(p):.0%} = {bot_value(p):.2f}")
+        gap = abs(a_ - b_)
+        why = ("inside the safety margin" if gap < bot_margin else
+               f"over the {bot_cap:.1f} cap" if bot_cap is not None and gap > bot_cap else f"score vs {bot_pass}")
+        print(f"Sides {a_:.2f} vs {b_:.2f}: {gap:.1f} apart, score {score:.1f}: {'PASS' if ok else 'FAIL'} ({why})")
+        return
 
     def plist(ids):
         return [dict(pid=p, pos=P[p].get("fantasy_positions") or [], val=tv(p)) for p in ids if P.get(p, {}).get("fantasy_positions")]
@@ -1460,7 +1500,7 @@ def main():
         return (" (you drop " + ", ".join(x["name"] for x in d) + ")") if d else ""
 
     if args.trades:
-        print(f"My lineup per-game talent: {base:.0f}. Trade bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. "
+        print(f"My lineup per-game talent: {base:.0f}. Trade bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg, FAIL over {bot_cap} apart. "
               f"Realistic: bot {real_bot}+ (or margin) and them +{real_them:.1f}/game.")
         print("\n## Realistic\n| Give | Get | From (record) | My gain | Their gain | Bot | Their side |\n|---|---|---|---|---|---|---|")
         for f in best_offers[:10]:
@@ -1712,7 +1752,7 @@ def main():
     o += ["", f"## Trade ideas (realistic: bot {real_bot}+ and them +{real_them:.1f}/game; best 9-man lineup gain for both sides)"]
     tshow = best_offers[:5]
     if tshow:
-        o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade. "
+        o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg, FAIL over {bot_cap} apart whatever the score. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade. "
               f"Trades take {(league.get('settings') or {}).get('trade_review_days', 0)} days to go through; points before then stay with the old team.",
               "| Give | Get | From (record) | You | Them | Bot | Their side | |", "|---|---|---|---|---|---|---|---|"]
         for f in tshow:

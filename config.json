@@ -61,7 +61,8 @@
   "min_trade_gain": 2.0,
   "trade_bot": {
     "pass_score": 70,
-    "safety_margin_ppg": 1.5
+    "safety_margin_ppg": 1.5,
+    "max_gap_ppg": 3.0
   },
   "min_trade_their_gain": 0.5,
   "realistic_bot_score": 85,
