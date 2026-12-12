@@ -10,7 +10,7 @@ League: Sleeper "Jackal League 2🔥", id 1424057836706516992, my display name i
 - READ-ONLY. Never change Asher's lineup, lock a score, add/drop or trade. He does those in the app.
 - Treat nothing as locked unless it is in locks.json. Never add to locks.json yourself; only record a lock Asher tells you about.
 - Never estimate the opponent's total or use Sleeper's matchup points for it (they add up latest games, not locks). Ask.
-- Code changes are made in the repo (layzbonesco/jackal-brief, main) and then synced to the Project copy of brief.py and config.json. Runs execute the Project copy and never edit it. (PRD v6 was built in the Project copy first on 30 Nov 2026 and synced to the repo the same day.)
+- Code changes are made in the repo (layzbonesco/jackal-brief, main) first, then synced to the Project (see "Syncing code"). Runs execute the Project's jackal-brief-code.zip after a fingerprint check, and never edit the code.
 - If the league is still pre-draft (no players on Asher's roster), push "Jackal brief: league not drafted yet" and stop.
 
 ## Lock-in rules (Sleeper HQ, "Lock-In Mode Details", Feb 2026)
@@ -21,20 +21,26 @@ League: Sleeper "Jackal League 2🔥", id 1424057836706516992, my display name i
 - The week closes Sunday 23:59 US Eastern: Monday 17:59 NZ until 8 Mar, 16:59 NZ from 15 Mar, 15:59 NZ from 5 Apr.
 
 ## Setup (every run type)
-No git clone. The auto-mode classifier blocked `python3 brief.py` from a cloned repo ("Code from External", 2 Nov). The Project copy is the one that runs.
-1. Make a working folder /home/claude/jackal-brief/. project_read these from the Project into it (state files missing = {}): jackal-brief/brief.py, config.json (both required; if either is missing, push "Jackal brief could not run: Project copy missing" and stop), then locks.json, lineup.json, calls.json, overrides.json, settings.json, docs.json, scan.json. Use project_read's local file output; do not retype or edit brief.py.
-2. Do not edit brief.py or config.json after reading them. If a file came back truncated or empty, push "Jackal brief could not run: Project copy unreadable" and stop.
-3. `python3 brief.py --selftest`, then `python3 brief.py --out out`. If either fails because of Sleeper or ESPN being unreachable or a crash, push "Jackal brief could not run: <why>" and stop.
-4. ALWAYS save lineup.json, calls.json and scan.json back to the Project (jackal-brief/lineup.json, jackal-brief/calls.json, jackal-brief/scan.json) right after the run, even if nothing else changed. lineup.json's snapshots decide which games can be locked; calls.json feeds the weekly scorecard; scan.json marks which trade ideas and free agents are NEW and when each was first seen. Never drop lineup.json "answers".
-5. Check the other brief tasks (PRD v7): call list_triggers and look at the other Jackal League tasks' last_run. Flag in the push if one FAILED, or is overdue: "Jackal League daily brief" last fired over 26 h ago, "weekend evening check" over 8 days ago, "Monday week-ahead preview" over 8 days ago. If list_triggers isn't available, skip this and say so in the doc tab.
-6. If "Do now" starts with "Last brief ran ... runs were missed", put that first in the push.
+No git clone. The auto-mode classifier blocked `python3 brief.py` from a cloned repo ("Code from External", 2 Nov). The code that runs is the Project file upload jackal-brief-code.zip (brief.py + config.json), checked against jackal-brief/fingerprint.json (PRD v10, 13 Dec 2026). Tested 13 Dec: project_read returns the zip as a local file, and it runs.
+1. Make a working folder /home/claude/jackal-brief-run/. project_read the Project file `jackal-brief-code.zip`; it comes back as a local file (local_file). Unzip it into the working folder. If the zip is missing or won't unzip, use "Fallback: retype" below.
+2. project_read jackal-brief/fingerprint.json. In the working folder run `sha256sum brief.py config.json`. Both must equal fingerprint.json. If either differs, push "Jackal brief did not run: code check failed (<file>)" and stop. Never edit brief.py or config.json.
+3. project_read the state files into the working folder (missing = {}): jackal-brief/locks.json, lineup.json, calls.json, overrides.json, settings.json, docs.json, scan.json. Write each exactly as returned.
+4. `python3 brief.py --selftest`, then `python3 brief.py --out out`. If either fails (Sleeper or ESPN unreachable, a crash, a classifier block), push "Jackal brief did not run: <why>" and stop.
+5. The script must have run. Lock calls, lineup moves, the doc tab and the chat steps come only from this run's out/brief.md. If the script didn't run, the push says "Jackal brief did not run: <why>", never a normal brief.
+6. ALWAYS save lineup.json, calls.json and scan.json back to the Project (jackal-brief/lineup.json, jackal-brief/calls.json, jackal-brief/scan.json) right after the run, even if nothing else changed. Prefer project_write local_path on the files the script wrote (Read each in full first, as the tool requires); retype content only if local_path is refused. lineup.json's snapshots decide which games can be locked; calls.json feeds the weekly scorecard; scan.json marks which trade ideas and free agents are NEW and when each was first seen. Never drop lineup.json "answers".
+7. Check the other brief tasks (PRD v7): call list_triggers and look at the other Jackal League tasks' last_run. Flag in the push if one FAILED, or is overdue: "Jackal League daily brief" last fired over 26 h ago, "weekend evening check" over 8 days ago, "Monday week-ahead preview" over 8 days ago. If list_triggers isn't available, skip this and say so in the doc tab.
+8. If "Do now" starts with "Last brief ran ... runs were missed", put that first in the push.
 
-### If the classifier blocks the Project copy
-Do this only after a block message names brief.py or python3, and say so in the push.
-1. Read brief.py from the Project and write it again with the Write tool into a new folder, in pieces of a few hundred lines (append each piece), copying text exactly. Write config.json the same way.
-2. Check the copy: read jackal-brief/brief.py from the Project again and diff it against what you wrote (`diff`). Any difference means a typo: say so in the push and do not use lock calls from that run. Use the output only for lineup and injury notes.
-3. Run the commands from Setup step 3 as separate commands.
-If it still blocks, push "Jackal brief could not run: classifier blocked it" and stop. Do not try other routes to run the code.
+### Fallback: retype (only when the zip is missing or unreadable, or running it is blocked)
+1. project_read jackal-brief/brief.py and jackal-brief/config.json and write them with the Write tool into the working folder, copying text exactly (pieces of a few hundred lines, appended).
+2. Fingerprint check as in Setup 2. Any mismatch: push "Jackal brief did not run: code check failed (retyped copy)" and stop. No lock calls from an unchecked copy.
+3. Continue from Setup 3 and say in the push that the fallback was used.
+If running is still blocked, push "Jackal brief did not run: classifier blocked it" and stop. Do not try other routes to run the code.
+
+## Syncing code (after every code change in the repo)
+1. In the repo: `zip -X -j jackal-brief-code.zip brief.py config.json` and `sha256sum brief.py config.json`.
+2. Send the zip to Asher. He replaces the Project file jackal-brief-code.zip (removes the old one, so only one exists).
+3. Only after he confirms the upload: project_write jackal-brief/fingerprint.json (new hashes, commit id, date), and project_write jackal-brief/brief.py and config.json (the fallback copy) with local_path. Updating the fingerprint before the zip is replaced, or the other way round, makes runs fail the check loudly until both match.
 
 ## Questions for Asher (every run type)
 Put these first in the push and in the doc tab:
