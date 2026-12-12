@@ -271,6 +271,88 @@ def minutes_expected(mins_back, base, ratio, ramp, max_back):
     return min(base, sum(recent) / len(recent) + ramp)
 
 
+# ---------- PRD v10 helpers ----------
+def miss_profile(team_dates, played, absence):
+    """Scattered misses for one player (PRD v10): (other games, missed, second nights, missed) over his team's
+    games, leaving out runs of `absence`+ missed games in a row (injuries: the injury feed covers those).
+    team_dates: US dates (ISO) his team played since he joined it; played: dates he had minutes.
+    A second night is a game the day after his team played."""
+    ds = sorted(set(team_dates))
+    skip, run = set(), []
+    for d in ds:
+        if d in played:
+            if len(run) >= absence:
+                skip.update(run)
+            run = []
+        else:
+            run.append(d)
+    if len(run) >= absence:
+        skip.update(run)
+    allset = set(ds)
+    on = om = sn = sm = 0
+    for d in ds:
+        if d in skip:
+            continue
+        miss = d not in played
+        if (dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() in allset:
+            sn, sm = sn + 1, sm + miss
+        else:
+            on, om = on + 1, om + miss
+    return on, om, sn, sm
+
+
+def shrink_rate(misses, games, league_rate, k):
+    """Miss rate pulled towards the league rate: (misses + k x league) / (games + k)."""
+    return (misses + k * league_rate) / (games + k)
+
+
+def match_lock_game(rec, games, tol=2.0):
+    """The game a locks.json entry refers to (PRD v10): its "game" date when recorded, else this week's game whose
+    score is closest to the recorded score, within tol. games: dicts with date and fp. None when nothing matches."""
+    if rec.get("game"):
+        return next((g for g in games if g["date"] == rec["game"]), None)
+    s = float(rec["score"])
+    near = [g for g in games if abs(g["fp"] - s) <= tol]
+    return min(near, key=lambda g: (abs(g["fp"] - s), g["date"])) if near else None
+
+
+def missed_runs(snap_times, now, schedule, lookback_h=72, grace_min=90):
+    """Scheduled runs in the last lookback_h hours that left no lineup snapshot within grace_min of their time
+    (PRD v10 heartbeat). schedule: dicts(name, tz, days [Mon=0..Sun=6], hm "HH:MM"). Runs in the last grace_min
+    are skipped (may still be running), and so is anything before the first snapshot on record."""
+    if not snap_times:
+        return []
+    first = min(snap_times)
+    start = max(now - dt.timedelta(hours=lookback_h), first)
+    grace = dt.timedelta(minutes=grace_min)
+    out = []
+    for s in schedule:
+        tz = ZoneInfo(s["tz"])
+        h, m = (int(x) for x in s["hm"].split(":"))
+        d = start.astimezone(tz).date()
+        while d <= now.astimezone(tz).date():
+            if d.weekday() in s["days"]:
+                t = dt.datetime.combine(d, dt.time(h, m), tz)
+                if start <= t <= now - grace and not any(t <= x <= t + grace for x in snap_times):
+                    out.append((s["name"], t))
+            d += dt.timedelta(days=1)
+    return sorted(out, key=lambda x: x[1])
+
+
+def opp_staleness(asof, now, max_h, played_since, benched):
+    """Why the opponent's total from settings.json can no longer be trusted (PRD v10), or None when it's fresh.
+    asof: when Asher gave it (None = unknown); played_since: one of his starters has played since then;
+    benched: names listed as open that are now on his bench."""
+    if benched:
+        return "his lineup changed since (" + ", ".join(benched) + " now on his bench)"
+    if asof is None:
+        return "time it was given unknown"
+    age = (now - asof).total_seconds() / 3600
+    if age > max_h and played_since:
+        return f"{age:.0f} h old and his starters have played since"
+    return None
+
+
 def selftest():
     D_ = dt.date
     # PRD v9: minutes
@@ -282,6 +364,34 @@ def selftest():
            and minutes_expected([13.2, 30.0], 33.2, 0.75, 3, 5) is None  # a full-minutes game clears the flag
            and minutes_expected([10, 10, 10, 10, 10], 33.2, 0.75, 3, 5) is None)  # 5 games back clears it
     print(f"selftest: minutes flag (absence, clear, ramp): {'OK' if okm else 'FAIL'}")
+    # PRD v10: miss profile, lock matching, heartbeat, opponent staleness
+    tdx = ["2026-11-01", "2026-11-02", "2026-11-04", "2026-11-05", "2026-11-07", "2026-11-09", "2026-11-10",
+           "2026-11-12", "2026-11-14", "2026-11-15", "2026-11-17"]  # second nights: 02, 05, 10, 15
+    pl = set(tdx) - {"2026-11-02", "2026-11-05", "2026-11-10", "2026-11-17"}  # sits 3 second nights, misses one other
+    mp1 = miss_profile(tdx, pl, 3) == (7, 1, 4, 3)
+    pl2 = set(tdx[:4])  # injured from 7 Nov on: the 7-game run is an absence, left out
+    mp2 = miss_profile(tdx, pl2, 3) == (2, 0, 2, 0)
+    mp3 = abs(shrink_rate(3, 4, 0.1, 4) - 0.425) < 1e-9
+    gms = [dict(date="2026-12-08", fp=17.0), dict(date="2026-12-11", fp=25.0)]
+    lk1 = (match_lock_game({"score": 25.0}, gms)["date"] == "2026-12-11"
+           and match_lock_game({"score": 24.0, "game": "2026-12-08"}, gms)["fp"] == 17.0
+           and match_lock_game({"score": 40.0}, gms) is None)
+    UT = dt.timezone.utc
+    sched = [dict(name="daily", tz="Pacific/Auckland", days=[0, 1, 2, 3, 4, 5, 6], hm="08:01"),
+             dict(name="weekend evening", tz="Pacific/Auckland", days=[5, 6], hm="20:07")]
+    snaps_ = [dt.datetime(2026, 12, 10, 19, 7, tzinfo=UT), dt.datetime(2026, 12, 11, 19, 8, tzinfo=UT),
+              dt.datetime(2026, 12, 12, 3, 38, tzinfo=UT)]
+    mr = missed_runs(snaps_, dt.datetime(2026, 12, 12, 19, 5, tzinfo=UT), sched)  # Sun 13 Dec 08:05 NZ
+    hb = [(n, t.strftime("%a %H:%M")) for n, t in mr] == [("weekend evening", "Sat 20:07")]
+    asof = dt.datetime(2026, 12, 11, 5, 38, tzinfo=UT)
+    st = (opp_staleness(asof, asof + dt.timedelta(hours=5), 12, True, []) is None
+          and opp_staleness(asof, asof + dt.timedelta(hours=22), 12, True, []) is not None
+          and opp_staleness(asof, asof + dt.timedelta(hours=22), 12, False, []) is None
+          and opp_staleness(None, asof, 12, False, []) is not None
+          and "Ingram" in opp_staleness(asof, asof + dt.timedelta(hours=1), 12, False, ["Brandon Ingram"]))
+    okv10 = mp1 and mp2 and mp3 and lk1 and hb and st
+    print(f"selftest: PRD v10 (miss profile {mp1 and mp2 and mp3}, lock match {lk1}, heartbeat {hb}, opponent age {st}): "
+          f"{'OK' if okv10 else 'FAIL'}")
     cases = [  # (comment, note date, today, played, team done, want[, ESPN status])
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 24), [], set(), "expired"),
         ("George won't play in Sunday's game against the Knicks (rest).", D_(2026, 11, 22), D_(2026, 11, 22), [], set(), "apply"),
@@ -332,7 +442,7 @@ def selftest():
     ok4 = abs(w["p_best"] - 0.5) < 0.02 and abs(w["opp_mean"] - 120.0) < 0.3
     print(f"selftest: opponent open starter -> win {w['p_best']:.3f} (want about 0.5), his expected final {w['opp_mean']:.1f}: "
           f"{'OK' if ok4 else 'FAIL'}")
-    return okm and ok0 and ok and ok2 and ok3 and ok4
+    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4
 
 
 # ---------------- lineup assignment (Hungarian, min cost) ----------------
@@ -461,8 +571,12 @@ def main():
         sb = soft(ESPN + "scoreboard?dates=" + day.replace("-", ""), {"events": []}, f"ESPN scoreboard {day}")
         for e in sb.get("events", []):
             comp = e["competitions"][0]
-            events.append(dict(day=day, start=e["date"], state=e["status"]["type"]["state"],
-                               done=e["status"]["type"]["completed"],
+            state_, done_ = e["status"]["type"]["state"], e["status"]["type"]["completed"]
+            if args.now:  # replays (PRD v10): each game as it stood at --now (assume about 2.5 h per game)
+                t0_ = dt.datetime.strptime(e["date"], "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
+                done_ = t0_ + dt.timedelta(hours=2.5) <= now
+                state_ = "post" if done_ else ("in" if t0_ <= now else "pre")
+            events.append(dict(day=day, start=e["date"], state=state_, done=done_,
                                teams=[TEAMMAP.get(c["team"]["abbreviation"], c["team"]["abbreviation"]) for c in comp["competitors"]]))
 
     def tip(iso):
@@ -488,6 +602,7 @@ def main():
 
     # ---- game logs (Sleeper weekly stats; one call per week, keyed by Sleeper player id)
     glog = collections.defaultdict(list)
+    done_pairs = {(t, e["day"]) for e in events if e["done"] for t in e["teams"]}
     wk_dates = collections.defaultdict(set)  # Sleeper week -> US dates in it (scheduled games included)
     for w in range(1, week + 2):
         rows = soft(SLEEPER2 + f"stats/nba/{season}/{w}?season_type=regular", [], f"Sleeper stats week {w}")
@@ -497,6 +612,8 @@ def main():
             st = r.get("stats") or {}
             if not st or not r.get("date"):
                 continue
+            if args.now and not (r["date"] < now_et.date().isoformat() or (r.get("team"), r["date"]) in done_pairs):
+                continue  # replays (PRD v10): no games after --now
             glog[r["player_id"]].append(dict(date=r["date"], min=st.get("min", 0) or 0, fp=round(fp(st), 2), team=r.get("team")))
     for pid in glog:
         glog[pid].sort(key=lambda g: g["date"])
@@ -660,6 +777,8 @@ def main():
                 out.append(v if idx == 0 or v >= 1 else max(D["default"], v / 2))
             else:
                 out.append(D["default"])
+        if MISS_ON and "dnp" not in o:  # PRD v10: his own miss rate is the floor under the injury chance
+            out = [max(p, game_miss(pid, g)) for p, g in zip(out, games)]
         return out
 
     def ros_dnp(pid):
@@ -675,7 +794,71 @@ def main():
             return D["out_long"]
         if "weeks" in c or "week" in c:
             return 0.5
-        return D["default"]
+        return ros_miss(pid) if MISS_ON else D["default"]
+
+    # ---- missed games (PRD v10): his own miss rate outside injury absences, overall and on back-to-back second
+    # nights, pulled towards the league rate. Only games before today (US) count, so --now replays don't look ahead.
+    MISS_ON = bool(CFG.get("miss_model"))
+    miss_k, miss_abs = CFG.get("miss_shrink_games", 4), CFG.get("miss_absence_games", 3)
+    done_before = now_et.date().isoformat()
+    team_sched = collections.defaultdict(set)  # team -> US dates with a game (played, or scheduled this week)
+    for t_, ds_ in team_dates.items():
+        team_sched[t_] |= {d for d in ds_ if d < done_before}
+    for e in events:
+        for t_ in e["teams"]:
+            team_sched[t_].add(e["day"])
+    prof_cache = {}
+
+    def miss_prof(pid):
+        """(other games, missed, second nights, missed) since he joined his current team, or None."""
+        if pid not in prof_cache:
+            team = P.get(pid, {}).get("team")
+            gl_ = [g for g in glog.get(pid, []) if g["date"] < done_before and g["min"] > 0]
+            joined = [g["date"] for g in gl_ if g.get("team") == team]
+            if not team or not joined:
+                prof_cache[pid] = None
+            else:
+                tds = [d for d in team_dates.get(team, ()) if min(joined) <= d < done_before]
+                prof_cache[pid] = miss_profile(tds, {g["date"] for g in gl_}, miss_abs)
+        return prof_cache[pid]
+
+    lg_ = [0, 0, 0, 0]
+    for pid_ in {p for r in rosters for p in (r["players"] or []) if p in P}:
+        pr_ = miss_prof(pid_)
+        if pr_:
+            lg_ = [a + b for a, b in zip(lg_, pr_)]
+    L_other = lg_[1] / lg_[0] if lg_[0] else D["default"]
+    L_sn = lg_[3] / lg_[2] if lg_[2] else L_other
+    L_share = lg_[2] / (lg_[0] + lg_[2]) if lg_[0] + lg_[2] else 0.0
+
+    def miss_rates(pid):
+        pr = miss_prof(pid)
+        if not pr:
+            return L_other, L_sn
+        return shrink_rate(pr[1], pr[0], L_other, miss_k), shrink_rate(pr[3], pr[2], L_sn, miss_k)
+
+    def second_night(team, day):
+        return (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat() in team_sched.get(team, ())
+
+    def game_miss(pid, g):
+        o_, s_ = miss_rates(pid)
+        return max(D["default"], s_ if second_night(P.get(pid, {}).get("team"), g["day"]) else o_)
+
+    def ros_miss(pid):
+        o_, s_ = miss_rates(pid)
+        pr = miss_prof(pid)
+        share = pr[2] / (pr[0] + pr[2]) if pr and pr[0] + pr[2] else L_share
+        return max(D["default"], (1 - share) * o_ + share * s_)
+
+    def miss_tag(pid, games):
+        """Lock-table note when his own miss rate drives the next game's chance (15%+)."""
+        if not MISS_ON or not games:
+            return ""
+        x = game_miss(pid, games[0])
+        if x < 0.15:
+            return ""
+        return (f"2nd night, sits {x:.0%}" if second_night(P.get(pid, {}).get("team"), games[0]["day"])
+                else f"misses {x:.0%} of games")
 
     # ---- per-player valuation
     def team_of(pid):
@@ -699,7 +882,7 @@ def main():
         val = max(lockable["fp"], pv) if lockable else pv
         return dict(pid=pid, name=nm(pid), team=team, pos=P.get(pid, {}).get("fantasy_positions") or [],
                     mu=mu, sd=sd, gp=n, prior=pm, games=games, dnps=dnps, pass_value=pv, lock=lockable, val=val,
-                    slot_seen=slot_seen, bench_game=bench_game,
+                    slot_seen=slot_seen, bench_game=bench_game, miss_tag=miss_tag(pid, games),
                     live=team in live, next_tip=nz(games[0]["start"]) if games else None,
                     next_utc=games[0]["start"] if games else "9999", inj=inj_info(pid))
 
@@ -744,12 +927,25 @@ def main():
     me = {pid: player(pid, starter=pid in starters) for pid in me_ids}
     ir = [player(pid) for pid in reserve if pid in P]
     mm = next((m for m in matchups if m["roster_id"] == mine["roster_id"]), {})
-    sl_pts = mm.get("players_points") or {}
 
     lp = os.path.join(HERE, "locks.json")
     ALL_LOCKS = json.load(open(lp)) if os.path.exists(lp) else {}
     canon = {norm(nm(p)): nm(p) for p in set(mine["players"] or []) | set(mm.get("starters") or []) if p in P}
     LOCKS = {canon.get(norm(k), k): v for k, v in ALL_LOCKS.get(wk_start.isoformat(), {}).items()}
+    # PRD v10: a locked score follows Sleeper's stat corrections. Find the game each lock refers to ("game" date, else
+    # the closest score this week) and bank its current score.
+    by_norm = {}
+    for p_ in set(mine["players"] or []) | set(mm.get("starters") or []):
+        if p_ in P:
+            by_norm.setdefault(norm(nm(p_)), p_)
+    for n_, v in list(LOCKS.items()):
+        pid_ = by_norm.get(norm(n_)) or next((p_ for p_ in P if norm(nm(p_)) == norm(n_)), None)
+        wk_g = [g for g in glog.get(pid_, []) if g["date"] in wk_days and g["min"] > 0] if pid_ else []
+        g_ = match_lock_game(v, wk_g)
+        if g_ and abs(g_["fp"] - float(v["score"])) >= 0.25:
+            WARN.append(f"{n_}: locked {float(v['score']):.1f}, Sleeper's stats for that game ({g_['date']} US) now give "
+                        f"{g_['fp']:.1f} (stat correction); banked uses {g_['fp']:.1f}")
+            LOCKS[n_] = dict(v, score=round(g_["fp"], 2), recorded=float(v["score"]))
     locked_pids = {pid for pid in starters if pid in me and me[pid]["name"] in LOCKS}
     # A lock stays with the roster after the player is traded or dropped (Sleeper shows the slot as "0").
     # Match those locks to their slot: Sleeper's matchup starters still name the player, else the slot in locks.json.
@@ -778,18 +974,26 @@ def main():
     if gap_h is not None and gap_h > CFG.get("missed_run_hours", 30):
         actions.append(("0000", f"Last brief ran {prev_t.astimezone(NZ).strftime('%a %d %b %H:%M')} NZ ({gap_h:.0f} h ago): runs were missed. "
                                 "Check the scheduled tasks; locks and lineup moves since then aren't in the snapshots"))
+    # heartbeat (PRD v10): every scheduled run leaves a lineup snapshot; a missing one means that run never ran the brief,
+    # whatever the task's status says
+    snap_ts = [dt.datetime.fromisoformat(s["t"]) for s in LJ.get("snapshots", []) if dt.datetime.fromisoformat(s["t"]) <= now]
+    no_show = missed_runs(snap_ts, now, CFG.get("scheduled_runs", []), lookback_h=CFG.get("heartbeat_lookback_h", 30))
+    if no_show:
+        actions.append(("0000", "Scheduled run" + ("s" if len(no_show) > 1 else "") + " left no brief: "
+                        + ", ".join(f"{n} {t.astimezone(NZ).strftime('%a %d %b %H:%M')} NZ" for n, t in no_show)
+                        + ". Lock calls in that window weren't checked; look at the task's run"))
     if unmatched:
         actions.append(("0000", f"Check locks.json: {', '.join(unmatched)} locked but not found in your lineup (score still counted in banked)"))
     for i, pid in enumerate(starters):
         if pid not in me:
             if i in lock_slot:
                 n_ = lock_slot[i]
-                lock_rows.append(dict(name=n_, score=float(LOCKS[n_]["score"]), sleeper=None, left=0, next_tip=None, threshold=None,
+                lock_rows.append(dict(name=n_, score=float(LOCKS[n_]["score"]), date=None, left=0, next_tip=None, threshold=None,
                                       call="LOCKED", why="no longer on your roster; the lock still counts", avg=None))
             continue
         r = me[pid]
         if pid in locked_pids:
-            lock_rows.append(dict(name=r["name"], score=LOCKS[r["name"]]["score"], sleeper=None, left=0, next_tip=None,
+            lock_rows.append(dict(name=r["name"], score=float(LOCKS[r["name"]]["score"]), date=None, left=0, next_tip=None,
                                   threshold=None, call="LOCKED", why="slot frozen for the week", avg=r["mu"]))
             continue
         n_left = len(r["games"])
@@ -797,7 +1001,7 @@ def main():
         note = BENCH_NOTE if (lk and r["slot_seen"] is None) else ""
         if r["bench_game"] and not r["live"]:
             bg = r["bench_game"]
-            lock_rows.append(dict(name=r["name"], score=bg["fp"], sleeper=sl_pts.get(pid), left=n_left, next_tip=r["next_tip"], threshold=None,
+            lock_rows.append(dict(name=r["name"], score=bg["fp"], date=bg["date"], left=n_left, next_tip=r["next_tip"], threshold=None,
                                   call="CAN'T LOCK", why=f"played that game on the bench ({bg['why']})", avg=r["mu"]))
         if lk:
             s, pv = lk["fp"], r["pass_value"]
@@ -817,7 +1021,9 @@ def main():
                 call, why = "PASS", f"passing is worth {pv:.1f}"
                 if pv - s < CFG["close_call_fp"]:
                     why += " (close call)"
-            lock_rows.append(dict(name=r["name"], score=s, sleeper=sl_pts.get(pid), left=n_left, next_tip=r["next_tip"],
+            if r["miss_tag"] and n_left:
+                why += f"; next game: {r['miss_tag']}"
+            lock_rows.append(dict(name=r["name"], score=s, date=lk["date"], left=n_left, next_tip=r["next_tip"],
                                   threshold=pv, call=call, why=why + (" (slot unknown: only if he was starting)" if note else ""), avg=r["mu"]))
         elif n_left == 1 and not r["live"] and not AUTO_LAST:
             actions.append((r["next_utc"], f"{r['name']}: his {r['next_tip']} NZ game is his last this week; lock it once it finishes (unlocked = 0)"))
@@ -966,17 +1172,40 @@ def main():
         ov_total, wp_source = 0.0, "week start: nothing banked yet"
         auto_open = [nm(p) for p in (opp_m.get("starters") or []) if p in P]
     if opp_m and ov_total is None:
-        # Sleeper's matchup points are each starter's latest game added up, not what he locked, so they can't stand in for his total
-        wp = dict(opp=owner[opp_m["roster_id"]], missing=True, sleeper_pts=float(opp_m.get("points") or 0))
+        # Sleeper's public matchup points don't show locks reliably (13 Dec audit), so they can't stand in for his total
+        wp = dict(opp=owner[opp_m["roster_id"]], missing=True)
         actions.append(("0000", f"Win mode is off: what is {wp['opp']}'s locked total right now, and which of his starters are still unlocked? "
                                 f"They go in settings.json as \"opponent_total\": {{\"{wk_start}\": <total>}} and \"opponent_open\": {{\"{wk_start}\": [<names>]}} "
-                                f"(Sleeper's {wp['sleeper_pts']:.1f} is his latest games, not his locks)"))
+                                "(Sleeper's public matchup points don't show his locks)"))
     elif opp_m:
         opp_name = owner[opp_m["roster_id"]]
         opp_total = float(ov_total)
         # his unlocked starters: Asher lists them (settings.json opponent_open); each is simulated like mine
         opp_open = auto_open if auto_open is not None else (CFG.get("opponent_open") or {}).get(wk_start.isoformat())
         opp_entries, opp_unknown, opp_named = [], [], []
+        # PRD v10: how fresh is his total? When it was given (settings.json opponent_asof) and his lineup now
+        opp_r = next(r for r in rosters if r["roster_id"] == opp_m["roster_id"])
+        his_starters = [p for p in (opp_r.get("starters") or []) if p in P]
+        st_norm = {norm(nm(p)) for p in his_starters}
+        on_roster = {norm(nm(p)) for p in (opp_r["players"] or []) if p in P}
+        asof_s = (CFG.get("opponent_asof") or {}).get(wk_start.isoformat())
+        try:
+            opp_asof = dt.datetime.fromisoformat(asof_s.replace("Z", "+00:00")) if asof_s else None
+        except ValueError:
+            opp_asof = None
+        given = auto_open is None and opp_open is not None
+        benched = [n for n in opp_open if norm(n) in on_roster and norm(n) not in st_norm] if given else []
+        listed = {norm(n) for n in (opp_open or [])}
+        unlisted = [nm(p) for p in his_starters if norm(nm(p)) not in listed] if given else []
+        his_teams = {P[p].get("team") for p in his_starters}
+        played_since = bool(opp_asof) and any((e["done"] or e["state"] == "in") and tip(e["start"]) >= opp_asof
+                                              and set(e["teams"]) & his_teams for e in events)
+        opp_stale = None if auto_open is not None else opp_staleness(opp_asof, now, CFG.get("opponent_stale_hours", 12),
+                                                                      played_since, benched)
+        if opp_stale:
+            when_ = opp_asof.astimezone(NZ).strftime("%a %d %b %H:%M") + " NZ" if opp_asof else "an unknown time"
+            actions.append(("0000", f"{opp_name}'s total ({opp_total:.1f}, given {when_}) is out of date: {opp_stale}. Send his locked "
+                                    "total and his unlocked starters to turn win mode back on; until then lock calls use the points rule"))
         if opp_open is None:
             actions.append(("0000", f"Which of {opp_name}'s starters are still unlocked? Add \"opponent_open\": {{\"{wk_start}\": [<names>]}} "
                                     f"to settings.json ([] if he's fully locked). Until then his {opp_total:.1f} is treated as final, "
@@ -989,6 +1218,8 @@ def main():
                 if not pid:
                     opp_unknown.append(name_)
                     continue
+                if auto_open is None and pid not in his_starters:
+                    continue  # on his bench now: can't score for him (flagged as benched)
                 r = player(pid, starter=True, check_slot=False)
                 opp_named.append(r["name"])
                 if r["games"] or r["lock"]:
@@ -1023,20 +1254,22 @@ def main():
             wl = win_probability(e2, f2, opp_total, n=CFG["winprob_sims"], min_gain=CFG["winprob_min_gain"], max_open=CFG["winprob_max_open"],
                                  opp_entries=opp_entries)
             wp_lineup = dict(p=wl["p_best"], moves=moves)
-        wp.update(opp=opp_name, opp_total=opp_total, source=wp_source, fixed=fixed, mine_now=mm.get("points") or 0.0, lineup=wp_lineup,
-                  opp_open=opp_open, opp_named=opp_named)
-        if (CFG.get("objective") == "win" and wp_lineup and wp_lineup["p"] < max(wp["p_best"], wp["p_ev"]) - CFG["winprob_min_gain"]
+        wp.update(opp=opp_name, opp_total=opp_total, source=wp_source, fixed=fixed, lineup=wp_lineup,
+                  opp_open=opp_open, opp_named=opp_named, stale=opp_stale, asof=opp_asof, benched=benched, unlisted=unlisted)
+        win_mode = CFG.get("objective") == "win" and not opp_stale  # PRD v10: stale data never overrides the points rule
+        cur_p = max(wp["p_best"], wp["p_ev"])
+        if (win_mode and wp_lineup and wp_lineup["p"] < max(wp["p_best"], wp["p_ev"]) - CFG["winprob_min_gain"]
                 and any(t.startswith("Start ") for _, t in actions)):
             actions[:] = [x for x in actions if not x[1].startswith("Start ")]
             actions.append(("0000", f"Keep your lineup: the points swap ({', '.join(wp_lineup['moves'])}) lowers win chance vs {opp_name} "
                                     f"from {max(wp['p_best'], wp['p_ev']):.0%} to {wp_lineup['p']:.0%}"))
-        if (wp_lineup and wp_lineup["p"] - max(wp["p_best"], wp["p_ev"]) >= CFG["winprob_min_gain"]
+        if (win_mode and wp_lineup and wp_lineup["p"] - cur_p >= CFG["winprob_min_gain"]
+                and round(wp_lineup["p"] * 100) > round(cur_p * 100)  # PRD v10: no "89% to 89%" lines
                 and not any(t.startswith("Start ") for _, t in actions)):
             actions.append((min(c["utc"] for c in changes) if changes else "0000",
                             f"Lineup swap lifts win chance vs {opp_name} from {max(wp['p_best'], wp['p_ev']):.0%} to {wp_lineup['p']:.0%}: "
                             + ", ".join(wp_lineup["moves"])))
-        if CFG.get("objective") == "win":
-            gain = wp["p_best"] - wp["p_ev"]
+        if win_mode:
             for row in lock_rows:
                 c = wp["calls"].get(row["name"])
                 if c is None or c == (row["call"] == "LOCK"):
@@ -1354,7 +1587,6 @@ def main():
         trade.append(dict(name=r["name"], team=r["team"], pos="/".join(r["pos"]), val=r["pass_value"], mu=r["mu"], owner=owner[rid], rec="%d-%d" % rec[rid]))
     trade.sort(key=lambda x: -x["mu"])
 
-    opp = next((m for m in matchups if mm and m["matchup_id"] == mm.get("matchup_id") and m["roster_id"] != mine["roster_id"]), None)
 
     # injury rows (my roster + IR)
     inj_rows = []
@@ -1371,10 +1603,6 @@ def main():
                                  override=(i["override"] or {}).get("note"), next_tip=r["next_tip"], left=len(r["games"]),
                                  dnp_next=r["dnps"][0] if r["dnps"] else None))
 
-    # sanity check: our score vs Sleeper's for starters' latest games
-    diffs = [(r["name"], r["score"], r["sleeper"]) for r in lock_rows if r.get("sleeper") is not None and abs(r["score"] - r["sleeper"]) > 0.5]
-    for n_, a, b in diffs:
-        WARN.append(f"{n_}: our score {a:.1f} vs Sleeper {b:.1f} (stat correction or scoring gap; trust Sleeper)")
 
     # ---- week ahead (PRD v7): only before the first game of the US week
     ahead = []
@@ -1452,10 +1680,11 @@ def main():
         o += ["", "## Week ahead (before the first game)"] + [f"- {a}" for a in ahead]
     o += ["", "## Lock or pass (starters; only locks.json counts as locked)"]
     if lock_rows:
-        o += ["| Player | Latest game | Sleeper | Per-game avg | Games left | Next tip (NZ) | Lock if at least | Call |", "|---|---|---|---|---|---|---|---|"]
+        o += ["| Player | Latest game | Per-game avg | Games left | Next tip (NZ) | Lock if at least | Call |", "|---|---|---|---|---|---|---|"]
         for r in lock_rows:
             th = f"{r['threshold']:.1f}" if r["threshold"] is not None else "-"
-            o.append(f"| {r['name']} | {r['score']:.1f} | {r['sleeper'] if r['sleeper'] is not None else '-'} | {'-' if r['avg'] is None else format(r['avg'], '.1f')} | {r['left']} | {r['next_tip'] or '-'} | {th} | **{r['call']}** ({r['why']}) |")
+            gd = f" ({dt.date.fromisoformat(r['date']).strftime('%a %d %b')} US)" if r.get("date") else ""
+            o.append(f"| {r['name']} | {r['score']:.1f}{gd} | {'-' if r['avg'] is None else format(r['avg'], '.1f')} | {r['left']} | {r['next_tip'] or '-'} | {th} | **{r['call']}** ({r['why']}) |")
     else:
         o.append("No starter has a lockable game right now.")
     o += ["", f"## Lineup (open slots now worth {cur_total:.1f}; best {opt_total:.1f})",
@@ -1472,7 +1701,7 @@ def main():
         o.append(f"| {s} | {r['name']} | {' '.join(x for x in (r['inj']['sleeper'] or '', min_tag(pid)) if x)} | {'-' if pid in locked_pids else len(r['games'])} | {v:.1f} | {'locked' if pid in locked_pids else ('live' if r['live'] else '')} |")
     if changes:
         tag = "Suggested" if opt_total - cur_total >= CFG["min_lineup_gain"] else f"Marginal (under {CFG['min_lineup_gain']:.0f} pts, optional)"
-        if wp and wp.get("lineup") and wp["lineup"]["p"] < max(wp["p_best"], wp["p_ev"]) - CFG["winprob_min_gain"]:
+        if wp and not wp.get("stale") and wp.get("lineup") and wp["lineup"]["p"] < max(wp["p_best"], wp["p_ev"]) - CFG["winprob_min_gain"]:
             tag += f" but it lowers your win chance ({max(wp['p_best'], wp['p_ev']):.0%} to {wp['lineup']['p']:.0%}), so keep the current lineup"
         o += ["", f"{tag}: " + "; ".join(f"start {c['put']} for {c['was']} (+{c['gain']:.1f})" for c in changes)]
         o.append("Slot layout after: " + ", ".join(moves))
@@ -1483,7 +1712,8 @@ def main():
     o += ["", f"## Trade ideas (realistic: bot {real_bot}+ and them +{real_them:.1f}/game; best 9-man lineup gain for both sides)"]
     tshow = best_offers[:5]
     if tshow:
-        o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade.",
+        o += [f"Bot bench level {BOT_R:.1f}; PASS at {bot_pass}+ or within {bot_margin} ppg. Long-term injured players are never offered; a short Out tag can make the bot FAIL a trade until it clears; a player you locked this week keeps that lock for you after a trade. "
+              f"Trades take {(league.get('settings') or {}).get('trade_review_days', 0)} days to go through; points before then stay with the old team.",
               "| Give | Get | From (record) | You | Them | Bot | Their side | |", "|---|---|---|---|---|---|---|---|"]
         for f in tshow:
             o.append(f"| {' + '.join(f['give'])} | {' + '.join(f['get'])} | {f['owner']} ({f['rec']}) | +{f['me']:.1f}{my_drop_s(f)} | +{f['them']:.1f} | {fair_s(f)} | "
@@ -1533,23 +1763,28 @@ def main():
         o.append(f"- {r['name']} ({r['team']}, {r['where']}): Sleeper {r['sleeper']}; ESPN {r['espn']}{dn}; next tip {r['next_tip'] or '-'} NZ, {r['left']} left{ov}")
     if not inj_rows:
         o.append("- None flagged.")
-    o += ["", "## Matchup"]
-    if mm and opp:
-        o.append(f"Me {mm.get('points', 0):.1f} vs {owner[opp['roster_id']]} {opp.get('points', 0):.1f}")
     if wp and wp.get("missing"):
         o += ["", f"## Win probability vs {wp['opp']}: off this week",
-              f"Needs {wp['opp']}'s locked total. Sleeper's matchup points ({wp['sleeper_pts']:.1f}) add up each of his starters' latest game, "
-              "not what he locked, so they can't be used.",
+              f"Needs {wp['opp']}'s locked total. Sleeper's public matchup points don't show his locks, so they can't be used.",
               f"Add `\"opponent_total\": {{\"{wk_start}\": <his total>}}` to settings.json; until then the lock calls use the points rule."]
     elif wp:
-        o += ["", f"## Win probability vs {wp['opp']} (to beat {wp['opp_total']:.1f}; source: {wp['source']})",
+        age_s = (f", given {wp['asof'].astimezone(NZ).strftime('%a %d %b %H:%M')} NZ, {(now - wp['asof']).total_seconds() / 3600:.0f} h ago"
+                 if wp.get("asof") else "")
+        o += ["", f"## Win probability vs {wp['opp']} (to beat {wp['opp_total']:.1f}; source: {wp['source']}{age_s})"]
+        if wp.get("stale"):
+            o.append(f"**Out of date** ({wp['stale']}): shown for information only; lock calls and lineup use the points rule.")
+        if wp.get("benched"):
+            o.append(f"Listed as open but now on his bench (left out): {', '.join(wp['benched'])}.")
+        if wp.get("unlisted"):
+            o.append(f"Starting now but not in the open list (locked, or moved in since?): {', '.join(wp['unlisted'])}.")
+        o += [
               f"Banked {wp['fixed']:.1f} in locked slots; {len(wp['calls']) + wp['skipped']} open starters simulated, {wp['n']} weeks.",
               (f"{wp['opp']}: {wp['opp_total']:.1f} banked + {len(wp['opp_named'])} open starter(s) simulated ({', '.join(wp['opp_named'])}); "
                f"expected final {wp['opp_mean']:.1f}." if wp["opp_named"] else
                f"{wp['opp']}: {wp['opp_total']:.1f}, treated as final"
                + (" (fully locked)." if wp["opp_open"] == [] else " (open starters not given: win chance may be too high).")),
               f"- Points rule calls: {wp['p_ev']:.1%}",
-              f"- Best calls ({'in use' if CFG.get('objective') == 'win' else 'shown only; objective is points'}): {wp['p_best']:.1%}",
+              f"- Best calls ({'not used: data out of date' if wp.get('stale') else 'in use' if CFG.get('objective') == 'win' else 'shown only; objective is points'}): {wp['p_best']:.1%}",
               f"- Lock everything lockable now: {wp['p_all']:.1%}"]
         if wp["calls"]:
             o += ["", "| Player | Points rule | Win-chance call |", "|---|---|---|"]
@@ -1558,7 +1793,7 @@ def main():
         if wp.get("lineup"):
             cur_p = max(wp["p_best"], wp["p_ev"])
             verdict = (" Keep your current lineup: the swap adds expected points but lowers the chance of winning."
-                       if wp["lineup"]["p"] < cur_p - CFG["winprob_min_gain"] else "")
+                       if wp["lineup"]["p"] < cur_p - CFG["winprob_min_gain"] and not wp.get("stale") else "")
             o.append(f"- Suggested lineup ({', '.join(wp['lineup']['moves'])}): {wp['lineup']['p']:.1%} vs {cur_p:.1%} now.{verdict}")
         else:
             o.append("- Your current lineup is already the suggested one.")
@@ -1580,8 +1815,9 @@ def main():
         CALLS = {k: v for k, v in CALLS.items() if k in keep}
         CALLS.setdefault(wk_start.isoformat(), []).append(dict(
             t=now.isoformat(timespec="minutes"),
-            calls=[dict(name=r["name"], score=r["score"], call=r["call"], threshold=r["threshold"], left=r["left"]) for r in lock_rows],
+            calls=[dict(name=r["name"], score=r["score"], date=r.get("date"), call=r["call"], threshold=r["threshold"], left=r["left"]) for r in lock_rows],
             win=(max(wp["p_best"], wp["p_ev"]) if wp and not wp.get("missing") else None),
+            win_stale=bool(wp and wp.get("stale")),
             actions=[a for _, a in actions[:8]]))
         json.dump(CALLS, open(cp_, "w"), indent=1)
         json.dump(dict(t=now.isoformat(timespec="minutes"), trades=[tkey(f) for f in best_offers[:10]], adds=[u["add"] for u in fshow],

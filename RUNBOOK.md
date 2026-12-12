@@ -9,7 +9,7 @@ League: Sleeper "Jackal League 2🔥", id 1424057836706516992, my display name i
 ## Hard rules
 - READ-ONLY. Never change Asher's lineup, lock a score, add/drop or trade. He does those in the app.
 - Treat nothing as locked unless it is in locks.json. Never add to locks.json yourself; only record a lock Asher tells you about.
-- Never estimate the opponent's total or use Sleeper's matchup points for it (they add up latest games, not locks). Ask.
+- Never estimate the opponent's total or use Sleeper's matchup points for it (Sleeper's public matchup data doesn't show locks reliably: 13 Dec audit). Ask.
 - Code changes are made in the repo (layzbonesco/jackal-brief, main) first, then synced to the Project (see "Syncing code"). Runs execute the Project's jackal-brief-code.zip after a fingerprint check, and never edit the code.
 - If the league is still pre-draft (no players on Asher's roster), push "Jackal brief: league not drafted yet" and stop.
 
@@ -18,6 +18,7 @@ League: Sleeper "Jackal League 2🔥", id 1424057836706516992, my display name i
 - Only a game played in a starting slot can be locked. Moving him between starting slots keeps it lockable; moving him in from the bench doesn't.
 - A locked player is frozen in his slot for the week. A lock stays with the roster if he's traded or dropped.
 - If a starter is left unlocked, Sleeper takes his team's final game of the week (0 if he didn't play).
+- Trades take 3 days to go through (league setting trade_review_days); points scored before then stay with the old team.
 - The week closes Sunday 23:59 US Eastern: Monday 17:59 NZ until 8 Mar, 16:59 NZ from 15 Mar, 15:59 NZ from 5 Apr.
 
 ## Setup (every run type)
@@ -29,7 +30,7 @@ No git clone. The auto-mode classifier blocked `python3 brief.py` from a cloned 
 5. The script must have run. Lock calls, lineup moves, the doc tab and the chat steps come only from this run's out/brief.md. If the script didn't run, the push says "Jackal brief did not run: <why>", never a normal brief.
 6. ALWAYS save lineup.json, calls.json and scan.json back to the Project (jackal-brief/lineup.json, jackal-brief/calls.json, jackal-brief/scan.json) right after the run, even if nothing else changed. Prefer project_write local_path on the files the script wrote (Read each in full first, as the tool requires); retype content only if local_path is refused. lineup.json's snapshots decide which games can be locked; calls.json feeds the weekly scorecard; scan.json marks which trade ideas and free agents are NEW and when each was first seen. Never drop lineup.json "answers".
 7. Check the other brief tasks (PRD v7): call list_triggers and look at the other Jackal League tasks' last_run. Flag in the push if one FAILED, or is overdue: "Jackal League daily brief" last fired over 26 h ago, "weekend evening check" over 8 days ago, "Monday week-ahead preview" over 8 days ago. If list_triggers isn't available, skip this and say so in the doc tab.
-8. If "Do now" starts with "Last brief ran ... runs were missed", put that first in the push.
+8. If "Do now" has "Last brief ran ... runs were missed" or "Scheduled run left no brief" (PRD v10 heartbeat: an expected run left no lineup snapshot), put it first in the push.
 
 ### Fallback: retype (only when the zip is missing or unreadable, or running it is blocked)
 1. project_read jackal-brief/brief.py and jackal-brief/config.json and write them with the Write tool into the working folder, copying text exactly (pieces of a few hundred lines, appended).
@@ -49,14 +50,16 @@ Put these first in the push and in the doc tab:
   (Before the opponent's first game of the week the brief uses 0 banked and all his starters open by itself, so it won't ask then.)
 When Asher answers (in that run's session or any session of this Project), record it and re-run:
 - start/bench -> lineup.json "answers": {"<name>": {"<US date of the game>": "start" | "bench"}}
-- opponent -> settings.json "opponent_total": {"<Monday of the US week>": <number>} and "opponent_open": {"<Monday>": [<names>]} ([] = fully locked)
-- a lock he made -> locks.json {"<Monday>": {"<name>": {"score": <x>, "locked": "<NZ date>", "slot": "<slot>"}}}
+- opponent -> settings.json "opponent_total": {"<Monday of the US week>": <number>}, "opponent_open": {"<Monday>": [<names>]} ([] = fully locked) and "opponent_asof": {"<Monday>": "<UTC time you record it, e.g. 2026-12-13T05:20:00Z>"} (PRD v10: the brief treats his total as out of date after 12 h once his starters have played, or as soon as a listed open player is benched, and then stops win mode from changing lock calls)
+- a lock he made -> locks.json {"<Monday>": {"<name>": {"score": <x>, "game": "<US date of that game>", "locked": "<NZ date>", "slot": "<slot>"}}}. The game date is in the Lock-or-pass table ("25.0 (Fri 11 Dec US)"). The brief banks Sleeper's current stats for that game, so stat corrections show up as a data warning.
 - a player a league-mate refused to trade, only if Asher asks to mark him untouchable -> settings.json "untouchable": {"<owner display name>": ["<Sleeper name>"]} (PRD v8; the brief then never asks for him)
 These are the only state changes you may make without being asked. Save each file back to the Project.
 
 ## Run type: daily (08:01 NZ)
 1. Setup.
 2. Injuries come from the ESPN feed and Sleeper automatically. Only web-search a player when he is a starter or likely swap-in AND his status is Out, Doubtful, Questionable or Day-To-Day AND the ESPN note is older than a day or doesn't say which game. If news changes the picture, add to overrides.json ("dnp" = miss chance per game, optional "out_until" UTC, "note" with source and date), re-run, save overrides.json back. Remove stale overrides.
+   Missed games (PRD v10, off until Asher switches on "miss_model"): each player's own miss rate outside injury absences, overall and on back-to-back second nights, sets the floor of his miss chance. The Lock-or-pass reason then says "next game: 2nd night, sits 40%". Overrides with "dnp" still win.
+   Opponent data (PRD v10): when Do now says his total "is out of date", ask Asher for a fresh total and open starters (Questions for Asher). The win section shows when it was given and which listed players are now benched.
    Minutes (PRD v9, 10 Dec 2026): a player back from 3+ missed games whose games back are all under 75% of his usual minutes is valued on his real minutes (Data warnings: "back from an absence on X min vs Y usual"). Data warnings also carry the Sleeper projection alarm: "Sleeper projects X for his <tip> NZ game, the brief uses Y: check minutes/news". When an alarm names a starter or likely swap-in, web-search him; if the news states a minutes limit, add "minutes": <n> (optional "minutes_until" UTC, "note" with source and date) to overrides.json, re-run, save it back. The alarm never changes a value on its own. When a minutes flag or override changes a lock or lineup call, say so in the chat-step reason ("KPJ on 14 min").
 3. Sanity-check "Do now". If you disagree with a call, say so and why; the model's threshold is usually right. "Close call" and "slot unknown" calls deserve a sentence.
 4. Every day the brief scans for improvements (PRD v5, v6): "Trade ideas" (every league-mate, RTiZZEL included; only trades that pass the trade bot's formula and give both sides a gain), "Free agents" (top 5 always) and "IR" (players who qualify, stash candidates). Copy all three sections into the doc tab. A trade idea that includes a player with a short Out tag may only fail the bot until the tag clears: say so if it matters.
@@ -120,4 +123,5 @@ Daily run: also name every trade idea and free-agent idea from "Do now" (gain +2
 - No games today -> say so and skip the lineup work.
 - The new league starts mid-season. Week numbers come from Sleeper (state/nba and the league's start week), not from counting from opening night.
 - Sleeper transactions unreachable -> the brief warns and falls back to "team played today" for waivers; say so if you recommend an add.
-- All-Star break: if Sleeper merges two NBA weeks into one fantasy week, the "Sleeper still shows last week" check could pick the wrong matchup on the second Monday. If that warning appears around the break, confirm the opponent in the app.
+- All-Star break: Sleeper keeps All-Star weeks as separate weeks (Sleeper HQ), so they're short weeks, not merged ones. If the "Sleeper still shows last week" warning appears around the break, confirm the opponent in the app.
+- Replays (`--now`) only see games finished by that time (PRD v10), so they reproduce past lock calls; rosters are still today's.

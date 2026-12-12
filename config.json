@@ -71,5 +71,43 @@
   "minutes_flag_ratio": 0.75,
   "minutes_ramp": 3,
   "minutes_max_games_back": 5,
-  "proj_alarm_ratio": 0.3
+  "proj_alarm_ratio": 0.3,
+  "miss_model": false,
+  "miss_shrink_games": 8,
+  "miss_absence_games": 3,
+  "opponent_stale_hours": 12,
+  "heartbeat_lookback_h": 30,
+  "scheduled_runs": [
+    {
+      "name": "daily brief",
+      "tz": "Pacific/Auckland",
+      "days": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "hm": "08:01"
+    },
+    {
+      "name": "weekend evening check",
+      "tz": "Pacific/Auckland",
+      "days": [
+        5,
+        6
+      ],
+      "hm": "20:07"
+    },
+    {
+      "name": "week-ahead preview",
+      "tz": "America/New_York",
+      "days": [
+        0
+      ],
+      "hm": "01:07"
+    }
+  ]
 }
