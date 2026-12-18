@@ -106,6 +106,15 @@ def pass_value(mu, sd, dnps):
     return v
 
 
+def blend_mu(mu, proj, w):
+    """PRD v11: blend the brief's per-game mean with Sleeper's per-game projection (w = Sleeper's share).
+    No projection (or w 0) -> the brief's own mean."""
+    if proj is None or not w or w <= 0:
+        return mu
+    w = min(1.0, w)
+    return (1 - w) * mu + w * proj
+
+
 def win_probability(entries, fixed, opp_total, n=12000, seed=7, min_gain=0.005, max_open=8, opp_entries=()):
     """Monte Carlo chance of finishing above opp_total, and the lock/pass calls that maximise it.
 
@@ -442,7 +451,13 @@ def selftest():
     ok4 = abs(w["p_best"] - 0.5) < 0.02 and abs(w["opp_mean"] - 120.0) < 0.3
     print(f"selftest: opponent open starter -> win {w['p_best']:.3f} (want about 0.5), his expected final {w['opp_mean']:.1f}: "
           f"{'OK' if ok4 else 'FAIL'}")
-    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4
+    # PRD v11: Sleeper projection blend
+    okb = (abs(blend_mu(20.0, 30.0, 0.5) - 25.0) < 1e-9  # 50/50
+           and blend_mu(20.0, None, 0.5) == 20.0  # no projection -> brief's own
+           and blend_mu(20.0, 30.0, 0) == 20.0  # dial off
+           and abs(blend_mu(20.0, 30.0, 1.5) - 30.0) < 1e-9)  # dial capped at 1
+    print(f"selftest: Sleeper projection blend (50/50, missing, off, cap): {'OK' if okb else 'FAIL'}")
+    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4 and okb
 
 
 # ---------------- lineup assignment (Hungarian, min cost) ----------------
@@ -648,6 +663,23 @@ def main():
         if pid not in prior and st and st.get("pts"):
             prior[pid] = fp(st) / (st.get("gp") or 1)
 
+    # ---- PRD v11: Sleeper's per-game projections for this US week, blended into model() ("week" and "ros")
+    # Each player's Sleeper figure = average of his projections for this week's games still to come (else all of them).
+    sproj = {}
+    if CFG.get("sleeper_proj_weight", 0) > 0:
+        rows_p = soft(SLEEPER2 + f"projections/nba/{season}/{week}?season_type=regular", [], "Sleeper game projections")
+        by_ = collections.defaultdict(dict)
+        for r in rows_p:
+            st = r.get("stats") or {}
+            if r.get("date") in wk_days and st and (st.get("gp") or 0) > 0:
+                by_[r["player_id"]][r["date"]] = fp(st)
+        today_s = now_et.date().isoformat()
+        for pid_, d_ in by_.items():
+            vals = [v for k_, v in d_.items() if k_ >= today_s] or list(d_.values())
+            sproj[pid_] = sum(vals) / len(vals)
+        if rows_p and not sproj:
+            WARN.append("Sleeper game projections had no rows for this week: values use the brief's own model only")
+
     def model_raw(pid):
         xs = [g["fp"] for g in glog.get(pid, []) if g["min"] > 0]
         pm = prior.get(pid, CFG["baseline_fp"])
@@ -688,17 +720,22 @@ def main():
 
     def model(pid, mode="week"):
         """mode "week": this week's value (minutes-adjusted); "ros": rest of season (halfway back to normal minutes);
-        "raw": unadjusted (the trade-bot replica, which must match the real bot)."""
+        "raw": unadjusted (the trade-bot replica, which must match the real bot).
+        PRD v11: "week" and "ros" then blend in Sleeper's projection (the minutes adjustment applies to the brief's
+        part only; "raw" never blends)."""
         mu, sd, n, pm = model_raw(pid)
-        mi = mins_info(pid) if mode != "raw" else None
-        if not mi:
+        if mode == "raw":
             return mu, sd, n, pm
-        gl_ = [g for g in glog.get(pid, []) if g["min"] > 0]
-        k = CFG["prior_weight_games"]
-        fpm = (k * pm + sum(g["fp"] for g in gl_)) / (k * mi["base"] + sum(g["min"] for g in gl_))  # FP per minute, blended
-        m = mi["exp"] if mode == "week" else (mi["exp"] + mi["base"]) / 2
-        mu2 = fpm * m
-        return mu2, max(CFG["min_sd"], sd * mu2 / mu) if mu > 0 else sd, n, pm
+        mi = mins_info(pid)
+        mu2, sd2 = mu, sd
+        if mi:
+            gl_ = [g for g in glog.get(pid, []) if g["min"] > 0]
+            k = CFG["prior_weight_games"]
+            fpm = (k * pm + sum(g["fp"] for g in gl_)) / (k * mi["base"] + sum(g["min"] for g in gl_))  # FP per minute, blended
+            m = mi["exp"] if mode == "week" else (mi["exp"] + mi["base"]) / 2
+            mu2 = fpm * m
+            sd2 = max(CFG["min_sd"], sd * mu2 / mu) if mu > 0 else sd
+        return blend_mu(mu2, sproj.get(pid), CFG.get("sleeper_proj_weight", 0)), sd2, n, pm
 
     # ---- injuries: ESPN feed + Sleeper status + manual overrides
     espn_raw = {}  # every note as ESPN has it (the trade bot's band uses these, as the bot does)
@@ -1842,8 +1879,9 @@ def main():
             o.append(f"- Assumes {', '.join(unk)} played his latest game in a starting slot (not known yet). If it was a bench game, this win chance is too high.")
     if WARN:
         o += ["", "## Data warnings"] + [f"- {w}" for w in WARN]
-    o += ["", f"_Model: per-game mean blends last season's FP/game (weight {CFG['prior_weight_games']} games) with this season's games; "
-               "lock threshold = value of passing under optimal stopping, with each game's miss chance; "
+    o += ["", f"_Model: per-game mean blends last season's FP/game (weight {CFG['prior_weight_games']} games) with this season's games"
+               + (f", then {CFG.get('sleeper_proj_weight', 0):.0%} Sleeper's game projection ({len(sproj)} players)" if sproj else "")
+               + "; lock threshold = value of passing under optimal stopping, with each game's miss chance; "
                + ("an unlocked starter's last game counts at week's end. " if AUTO_LAST else "an unlocked starter scores 0 at week's end. ") + "Scoring read from the league._"]
     text = "\n".join(o)
     open(os.path.join(args.out, "brief.md"), "w").write(text)
