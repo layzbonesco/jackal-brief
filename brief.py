@@ -325,6 +325,13 @@ def match_lock_game(rec, games, tol=2.0):
     return min(near, key=lambda g: (abs(g["fp"] - s), g["date"])) if near else None
 
 
+def lock_window_closed(last_played, team_done_days):
+    """PRD v12: the first finished team game after the player's last played game, or None. In Lock-in mode any game his
+    team plays, even one he sits, ends the window to lock the game before it (Sleeper then counts that 0 as his latest)."""
+    later = sorted(d for d in team_done_days if d > last_played)
+    return later[0] if later else None
+
+
 def missed_runs(snap_times, now, schedule, lookback_h=72, grace_min=90):
     """Scheduled runs in the last lookback_h hours that left no lineup snapshot within grace_min of their time
     (PRD v10 heartbeat). schedule: dicts(name, tz, days [Mon=0..Sun=6], hm "HH:MM"). Runs in the last grace_min
@@ -457,7 +464,12 @@ def selftest():
            and blend_mu(20.0, 30.0, 0) == 20.0  # dial off
            and abs(blend_mu(20.0, 30.0, 1.5) - 30.0) < 1e-9)  # dial capped at 1
     print(f"selftest: Sleeper projection blend (50/50, missing, off, cap): {'OK' if okb else 'FAIL'}")
-    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4 and okb
+    # PRD v12: lock window closes when his team plays without him (Davis, 31.0 Tue 22 Dec, sat Wed 23 Dec)
+    okw = (lock_window_closed("2026-12-22", ["2026-12-21", "2026-12-22", "2026-12-23"]) == "2026-12-23"
+           and lock_window_closed("2026-12-23", ["2026-12-21", "2026-12-23"]) is None
+           and lock_window_closed("2026-12-22", []) is None)
+    print(f"selftest: lock window closes on a team game he sat: {'OK' if okw else 'FAIL'}")
+    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4 and okb and okw
 
 
 # ---------------- lineup assignment (Hungarian, min cost) ----------------
@@ -911,6 +923,11 @@ def main():
         pv = pass_value(mu, sd, dnps) if games else 0.0
         wk = [g for g in glog.get(pid, []) if g["date"] in wk_days]
         lockable = wk[-1] if (starter and wk and team not in live) else None
+        expired = None
+        if lockable:  # PRD v12: his team has played since without him -> that game can no longer be locked
+            sat = lock_window_closed(lockable["date"], [d for (t, d) in done_pairs if t == team and d in wk_days])
+            if sat:
+                lockable, expired = None, dict(wk[-1], sat=sat)
         slot_seen, bench_game = None, None
         if check_slot is None:
             check_slot = pid in (mine["players"] or [])  # snapshots only know my lineup
@@ -921,7 +938,7 @@ def main():
         val = max(lockable["fp"], pv) if lockable else pv
         return dict(pid=pid, name=nm(pid), team=team, pos=P.get(pid, {}).get("fantasy_positions") or [],
                     mu=mu, sd=sd, gp=n, prior=pm, games=games, dnps=dnps, pass_value=pv, lock=lockable, val=val,
-                    slot_seen=slot_seen, bench_game=bench_game, miss_tag=miss_tag(pid, games),
+                    slot_seen=slot_seen, bench_game=bench_game, expired=expired, miss_tag=miss_tag(pid, games),
                     live=team in live, next_tip=nz(games[0]["start"]) if games else None,
                     next_utc=games[0]["start"] if games else "9999", inj=inj_info(pid))
 
@@ -1042,6 +1059,12 @@ def main():
             bg = r["bench_game"]
             lock_rows.append(dict(name=r["name"], score=bg["fp"], date=bg["date"], left=n_left, next_tip=r["next_tip"], threshold=None,
                                   call="CAN'T LOCK", why=f"played that game on the bench ({bg['why']})", avg=r["mu"]))
+        if r.get("expired") and not r["live"]:
+            ex = r["expired"]
+            lock_rows.append(dict(name=r["name"], score=ex["fp"], date=ex["date"], left=n_left, next_tip=r["next_tip"], threshold=None,
+                                  call="EXPIRED", why=f"his team played {ex['sat']} without him, so this game can't be locked any more"
+                                  + (f"; lock or pass his next game ({r['next_tip']} NZ)" if n_left else "; 0 this week unless swapped"),
+                                  avg=r["mu"]))
         if lk:
             s, pv = lk["fp"], r["pass_value"]
             if note:

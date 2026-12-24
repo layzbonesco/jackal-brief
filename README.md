@@ -39,6 +39,8 @@ Other scripts (not used by the daily runs):
 - **Miss chance per game**: overrides.json first, then the ESPN injuries feed (Out / Day-To-Day / Questionable...; "expected to miss time" means every game this week), then Sleeper's status, else 5%.
 - **Lock threshold** = value of passing, by optimal stopping over the remaining games: work back from the last game.
   Lock if the score is at least that value. Calls within 2 points are marked close.
+- **Lock window** (PRD v12): a game stops being lockable as soon as his team plays again, even a game he sits.
+  The brief then marks it EXPIRED (Sleeper counts the 0 as his latest game) and values him on his remaining games.
 - **Win probability** (`objective: "win"`, the default): for every starter with a lockable score, the brief simulates the rest of the week (12,000 weeks)
   for every combination of locks, on the same simulated weeks, and uses the calls that best beat the opponent's total (only when that beats the points rule by
   `winprob_min_gain`). The opponent's locked total and his unlocked starters are set each week in settings.json (`opponent_total`, `opponent_open`, keyed by the Monday).
