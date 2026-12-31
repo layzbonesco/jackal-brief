@@ -8,3 +8,5 @@ lineup.json
 calls.json
 scan.json
 docs.json
+history/
+*.zip

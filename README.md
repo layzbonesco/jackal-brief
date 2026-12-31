@@ -43,14 +43,19 @@ Other scripts (not used by the daily runs):
   The brief then marks it EXPIRED (Sleeper counts the 0 as his latest game) and values him on his remaining games.
 - **Win probability** (`objective: "win"`, the default): for every starter with a lockable score, the brief simulates the rest of the week (12,000 weeks)
   for every combination of locks, on the same simulated weeks, and uses the calls that best beat the opponent's total (only when that beats the points rule by
-  `winprob_min_gain`). The opponent's locked total and his unlocked starters are set each week in settings.json (`opponent_total`, `opponent_open`, keyed by the Monday).
+  `winprob_min_gain`, 3 points). A trailing opponent is simulated on the points rule and passing on everything he can still lock, and the better one for him counts (PRD v15). The opponent's locked total and his unlocked starters are set each week in settings.json (`opponent_total`, `opponent_open`, keyed by the Monday).
   Sleeper's matchup points can't be used: they add up each starter's latest game, not what was locked. Without them, win mode is off and "Do now" asks.
 - **Banked points** = every lock in locks.json for the week, including players since traded or dropped.
 - **Bench games can't be locked.** Sleeper keeps no record of which slot a player was in, so every run appends a snapshot to `lineup.json`.
   A game counts as a starting-slot game if a snapshot was taken while it was live, or the snapshots just before and after it agree. Otherwise "Do now" asks.
 - **Lineup**: locked starters and players whose game is live are frozen; the best layout of the open slots is found by assignment. Changes under 2 points are shown as optional.
-- **Trade ideas** (PRD v5): 1-for-1, 2-for-1 and 1-for-2 with every team, scored with the league trade bot's formula (value above bench level × injury band;
-  PASS at 70+ or within 1.5 ppg), kept only when both sides' best 9-man lineups improve.
+- **Trade ideas** (PRD v15): 1-for-1, 2-for-1, 1-for-2 and 2-for-2 with every team, checked with the league trade bot's formula (value above bench level × injury band;
+  PASS at 70+ or within 1.5 ppg) and ranked on points a week in the fantasy playoffs (weeks 22-24, week 22 at half weight):
+  - each player's expected locked score per week, from the real NBA schedule (Sleeper's season feed), his missed games and second nights, and the brief's average blended with Sleeper's projections for those weeks;
+  - a one-third cut for players on the eight worst NBA teams (late-season shutdowns);
+  - best nine plus a third of the next three, for injury cover;
+  - injured players count from their return date (ESPN's note, or `"back"` in overrides.json); no date by `return_by` means never offered;
+  - the other side's gain is over the next `now_weeks` weeks. All dials are in config.json `trades`.
 - **Free agents** (PRD v6): active, not rostered, 2+ games at 18+ minutes or last season 22+ FP/game. Top 5 always shown with:
   - per game: the blend, this season (games) and last season;
   - this week: lineup gain with him in place of one of the 4 weakest bench players;
@@ -62,12 +67,14 @@ Other scripts (not used by the daily runs):
 - **Week ahead** (PRD v7): before the first game of the US week, the brief shows games per player (4-game players), both lineups' games and expected points, and the best adds with waiver timing.
   - Win mode runs with the opponent at 0 banked and all his starters open, which is a fact before his first game.
   - If Sleeper still shows last week, the next week's matchup is used.
-- **Repeats** (PRD v7): `scan.json` keeps when each idea was first seen. Ideas leave Do now (and the push) after `repeat_days` (2) unless their gain moves 1.0+.
-- **IR**: a "move X to IR" action when a rostered player qualifies and a slot is free; injured free agents worth stashing.
+- **Repeats** (PRD v7): `scan.json` keeps when each idea was first seen. At most one trade idea is in Do now, for a day (`trades.repeat_hours`). Free-agent ideas leave Do now (and the push) after `repeat_days` (2) unless their gain moves 1.0+.
+- **IR**: a "move X to IR" action only when a slot is free and an add worth +2 needs the bench spot (PRD v15); injured free agents worth stashing.
+- **History** (PRD v15): calls.json keeps this week and last week. Older weeks go to `history/calls-<Monday>.json`, which `--review <Monday>` reads.
 - Data warnings (a failed feed, our score differing from Sleeper's by more than 0.5) are listed at the end of the brief.
 
 ## Known limits
 - Sleeper's stats endpoints (`api.sleeper.com/stats/...`) and ESPN's feeds are unofficial and could change.
 - Flagrant and technical fouls aren't in the game stats, so those rare -2s are missed (a warning shows if Sleeper's score differs).
-- ESPN injury notes don't expire yet: a one-game "Out" keeps applying after that game (open, audit 24 Nov).
+- The free agents' "Rest of season" column still blends in this week's Sleeper projections, which swing with short-term injuries. Trade values don't (PRD v15).
+- Return dates from re-check notes are a guess (re-check + `recheck_extra_days`).
 - Waiver "clears" times are approximate: Sleeper clears waivers when its waiver run processes.
