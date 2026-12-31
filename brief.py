@@ -369,6 +369,29 @@ def opp_staleness(asof, now, max_h, played_since, benched):
     return None
 
 
+IR_OK_TAGS = ("Out", "IR", "Sus", "DNR")
+
+
+def ir_fix(bad, ir_ok_active, drop_pool, open_spots=0):
+    """PRD v14: what to do for IR players who no longer qualify (Sleeper status not Out/IR/Sus/DNR).
+    bad: [name] on IR who no longer qualify. ir_ok_active: [name] on the active roster who qualify (swap first).
+    drop_pool: [(name, rest-of-season value)] droppable active players (outside the season-long best 9).
+    open_spots: empty active-roster spots (no drop needed while there is one).
+    Returns [(bad name, "open"|"swap"|"drop"|"none", other or None)]."""
+    out, swaps, drops = [], list(ir_ok_active), sorted(drop_pool, key=lambda x: x[1])
+    for b in bad:
+        if open_spots > 0:
+            open_spots -= 1
+            out.append((b, "open", None))
+        elif swaps:
+            out.append((b, "swap", swaps.pop(0)))
+        elif drops:
+            out.append((b, "drop", drops.pop(0)[0]))
+        else:
+            out.append((b, "none", None))
+    return out
+
+
 def selftest():
     D_ = dt.date
     # PRD v9: minutes
@@ -469,7 +492,15 @@ def selftest():
            and lock_window_closed("2026-12-23", ["2026-12-21", "2026-12-23"]) is None
            and lock_window_closed("2026-12-22", []) is None)
     print(f"selftest: lock window closes on a team game he sat: {'OK' if okw else 'FAIL'}")
-    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4 and okb and okw
+    # PRD v14: a DTD player on IR needs a swap (if an Out player is active) or the lowest rest-of-season drop
+    oki = (ir_fix(["Curry"], [], [("Reed", 16.8), ("KPJ", 15.8)]) == [("Curry", "drop", "KPJ")]
+           and ir_fix(["Curry"], ["Davis"], [("KPJ", 15.8)]) == [("Curry", "swap", "Davis")]
+           and ir_fix(["A", "B"], [], [("X", 10.0)]) == [("A", "drop", "X"), ("B", "none", None)]
+           and ir_fix([], [], [("X", 1.0)]) == []
+           and ir_fix(["Curry"], ["Davis"], [("KPJ", 15.8)], open_spots=1) == [("Curry", "open", None)]
+           and "DTD" not in IR_OK_TAGS and None not in IR_OK_TAGS)
+    print(f"selftest: IR player who no longer qualifies -> swap or lowest drop: {'OK' if oki else 'FAIL'}")
+    return okv10 and okm and ok0 and ok and ok2 and ok3 and ok4 and okb and okw and oki
 
 
 # ---------------- lineup assignment (Hungarian, min cost) ----------------
@@ -1188,6 +1219,8 @@ def main():
                 best_r = (tot, len(tp) - 1 in asg.values(), d_)
         u["ros_lineup"] = best_r[0] - ros_base
         u["starts"] = best_r[1]
+        if not best_r[1] and ros_bench:  # bench-only add: replaces the weakest season-long bench player (PRD v14)
+            best_r = (best_r[0], best_r[1], min(ros_bench, key=lambda x: x["val"]))
         u["ros_drop"] = nm(best_r[2]["pid"]) if best_r[2] else None
         lf = last_fpg.get(u["pid"])
         xs = [g["fp"] for g in glog.get(u["pid"], []) if g["min"] > 0]
@@ -1199,7 +1232,25 @@ def main():
     IR_OK = {"Out", "IR", "Sus", "DNR"}
     ir_now = [me[p]["name"] for p in me_ids if P[p].get("injury_status") in IR_OK and p not in locked_pids
               and not (p in starters and me[p]["lock"])]
-    if ir_free and ir_now:
+    # PRD v14: IR players whose Sleeper status no longer qualifies make the roster illegal (adds/claims held)
+    ir_bad = [nm(p) for p in reserve if p in P and P[p].get("injury_status") not in IR_OK]
+    ros_best9 = {ros_pool[j]["pid"] for j in ros_opt.values()}
+    active_cap = len([s_ for s_ in league["roster_positions"] if s_ != "IR"])
+    ir_fixes = ir_fix(ir_bad, ir_now, [(me[x["pid"]]["name"], x["val"]) for x in ros_pool if x["pid"] not in ros_best9],
+                      open_spots=max(0, active_cap - len(me_ids)))
+    for b, how, other in ir_fixes:
+        st_ = next((P[p].get("injury_status") or "healthy" for p in reserve if p in P and nm(p) == b), "healthy")
+        if how == "open":
+            txt = f"Move {b} from IR to the bench (you have an open bench spot, no drop needed)"
+        elif how == "swap":
+            txt = f"Swap IR: move {other} to IR and {b} to the bench"
+        elif how == "drop":
+            txt = f"Drop {other}, then move {b} from IR to the bench"
+        else:
+            txt = f"Move {b} off IR (needs a roster spot: no clear drop)"
+        actions.append(("0001", f"{b} no longer qualifies for IR (Sleeper: {st_}). {txt}. Adds and claims are held until then"
+                        " (check the app if he's been ruled Out again)"))
+    if ir_free and ir_now and not ir_fixes:
         actions.append(("0002", f"Move {', '.join(ir_now[:ir_free])} to IR ({ir_free} IR slot{'s' if ir_free > 1 else ''} free): opens a bench spot"))
     stash = []
     if ir_free:
@@ -1836,12 +1887,15 @@ def main():
             if not u["starts"]:
                 return f"bench only ({u['ros_gain']:+.1f}/game vs your weakest bench)"
             s = f"starts: {u['ros_lineup']:+.1f}/game"
-            return s + (f", drop {u['ros_drop']}" if u["ros_drop"] and u["ros_drop"] != u["drop"] else "")
+            return s
+
+        def drop_cell(u):  # PRD v14: name the season-long drop too when it differs from this week's
+            return u["drop"] + (" (season: " + u["ros_drop"] + ")" if u["ros_drop"] and u["ros_drop"] != u["drop"] else "")
 
         o += ["| Add | Pos | Team | Games left | Per game: blend · this yr / last yr | This week | Rest of season | Drop | Claim | |",
               "|---|---|---|---|---|---|---|---|---|---|"]
         for u in fshow:
-            o.append(f"| {u['add']} | {u['pos']} | {u['team']} | {u['left']} | {fpg(u)} | {u['gain']:+.1f} | {rs(u)} | {u['drop']} | "
+            o.append(f"| {u['add']} | {u['pos']} | {u['team']} | {u['left']} | {fpg(u)} | {u['gain']:+.1f} | {rs(u)} | {drop_cell(u)} | "
                      f"{u['wlabel'] or 'free'} | {'NEW' if u['new'] else ''} |")
         o.append("Per game: the blend the brief ranks on (last season counts as 5 games); last yr shows - under 10 games played. "
                  "This week = gain to your best lineup this week. Rest of season = gain to your best 9-man lineup over the season "
@@ -1849,12 +1903,14 @@ def main():
     else:
         o.append("No healthy free agents pass the minutes filter.")
     o += ["", f"## IR ({ir_free} of {ir_slots} slots free)"]
+    for b, how, other in ir_fixes:
+        o.append(f"- No longer qualifies: {b}" + (" (open bench spot: just move him)" if how == "open" else f" (swap with {other})" if how == "swap" else f" (drop {other})" if how == "drop" else ""))
     if ir_now:
         o.append(f"- Qualify now (Out/Sus/DNR): {', '.join(ir_now)}")
     if stash:
         o.append("- Injured free agents worth stashing: " + "; ".join(f"{x['name']} ({x['pos']}, {x['team']}, {x['mu']:.1f}/game{': ' + x['note'] if x['note'] else ''})"
                                                                      + (f" [{x['wlabel']}]" if x["wlabel"] else "") for x in stash[:3]))
-    if not ir_now and not stash:
+    if not ir_now and not stash and not ir_fixes:
         o.append("- Nothing to do.")
     o += ["", "## Injuries (my roster)"]
     for r in inj_rows or []:
@@ -1929,7 +1985,7 @@ def main():
     json.dump(dict(week=week, now=now.isoformat(), actions=[a for _, a in actions], lock=lock_rows, changes=changes,
                    upgrades=fshow, free_agents_checked=[dict(add=u["add"], gain=round(u["gain"], 1), ros_lineup=round(u["ros_lineup"], 1),
                                                              starts=u["starts"], claim=u["wlabel"] or "free") for u in ups],
-                   waiver_priority=my_wpos, minutes_flags=minutes_flags, proj_alarms=proj_alarms, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stretch=stretch[:3], stash=stash[:3], ir_now=ir_now, trade=trade[:10], injuries=inj_rows, warnings=WARN),
+                   waiver_priority=my_wpos, minutes_flags=minutes_flags, proj_alarms=proj_alarms, week_ahead=ahead, quiet=quiet, missed_run_gap_h=gap_h, stale_notes=stale_notes, trade_ideas=best_offers[:5], stretch=stretch[:3], stash=stash[:3], ir_now=ir_now, ir_bad=ir_fixes, trade=trade[:10], injuries=inj_rows, warnings=WARN),
               open(os.path.join(args.out, "brief.json"), "w"), indent=1, default=str)
     print(text)
 
